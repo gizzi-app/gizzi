@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "initial-version": "0.1.0",
+  "versioning": "always-bump-minor",
+  "always-update": true,
+  "packages": {
+    ".": {
+      "release-type": "node",
+      "package-name": "gizzi",
+      "extra-files": [
+        {
+          "type": "json",
+          "path": "packages/memfs/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "apps/worker/package.json",
+          "jsonpath": "$.version"
+        }
+      ]
+    }
+  }
+}

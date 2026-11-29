@@ -1,0 +1,52 @@
+$schema: "https://moonrepo.dev/schemas/project.json"
+
+id: "worker"
+layer: "application"
+language: "typescript"
+stack: "backend"
+
+dependsOn:
+  - "memfs"
+
+fileGroups:
+  sources:
+    - "src/**/*.ts"
+    - "!src/**/*.test.ts"
+  tests:
+    - "src/**/*.test.ts"
+  configs:
+    - "package.json"
+    - "tsconfig.json"
+    - "/tsconfig.base.json"
+
+tasks:
+  typecheck:
+    command: "bun run typecheck"
+    deps:
+      - "^:typecheck"
+    inputs:
+      - "@group(sources)"
+      - "@group(tests)"
+      - "@group(configs)"
+    toolchain: "system"
+
+  test:
+    command: "bun run test"
+    deps:
+      - "^:test"
+    inputs:
+      - "@group(sources)"
+      - "@group(tests)"
+      - "@group(configs)"
+    toolchain: "system"
+
+  build:
+    command: "bun run build"
+    deps:
+      - "^:build"
+    inputs:
+      - "@group(sources)"
+      - "@group(configs)"
+    outputs:
+      - "dist"
+    toolchain: "system"
