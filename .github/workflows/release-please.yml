@@ -13,6 +13,7 @@ concurrency:
 jobs:
   release-please:
     name: Manage release PR and GitHub release
+    if: github.repository == 'gizzi-app/gizzi'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -89,7 +90,7 @@ jobs:
           allowed_signers="${work_dir}/allowed_signers"
           askpass_script="${work_dir}/askpass.sh"
 
-          printf '%s\n' "${GIT_SIGNING_KEY%$'\n'}" > "$key_file"
+          printf '%s\n' "${GIT_SIGNING_KEY%$'\n'}" | tr -d '\r' > "$key_file"
           chmod 600 "$key_file"
           pub_key="$(ssh-keygen -y -f "$key_file")"
           printf 'kaaloo@gmail.com %s\n' "$pub_key" > "$allowed_signers"
