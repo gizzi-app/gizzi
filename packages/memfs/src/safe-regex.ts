@@ -48,6 +48,29 @@ function isDigit(ch: string): boolean {
   return code >= 48 && code <= 57;
 }
 
+function isAsciiLetter(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiAlnum(ch: string): boolean {
+  return isDigit(ch) || isAsciiLetter(ch);
+}
+
+function hexDigitValue(ch: string): number {
+  const code = ch.charCodeAt(0);
+  if (code >= 48 && code <= 57) {
+    return code - 48;
+  }
+  if (code >= 65 && code <= 70) {
+    return code - 55;
+  }
+  if (code >= 97 && code <= 102) {
+    return code - 87;
+  }
+  return -1;
+}
+
 function isWhitespace(ch: string): boolean {
   return (
     ch === " " ||
@@ -88,12 +111,21 @@ function makeRangePredicate(
     if (code >= lo && code <= hi) {
       return true;
     }
-    const lowerCode = c.toLowerCase().charCodeAt(0);
-    if (lowerCode >= lo && lowerCode <= hi) {
-      return true;
+    const lower = c.toLowerCase();
+    if (lower.length === 1) {
+      const lowerCode = lower.charCodeAt(0);
+      if (lowerCode >= lo && lowerCode <= hi) {
+        return true;
+      }
     }
-    const upperCode = c.toUpperCase().charCodeAt(0);
-    return upperCode >= lo && upperCode <= hi;
+    const upper = c.toUpperCase();
+    if (upper.length === 1) {
+      const upperCode = upper.charCodeAt(0);
+      if (upperCode >= lo && upperCode <= hi) {
+        return true;
+      }
+    }
+    return false;
   };
 }
 
@@ -340,6 +372,107 @@ class RegexParser {
     return inner;
   }
 
+  private parseHexDigits(count: number, label: string): number {
+    const startPos = this.pos - 2;
+    let value = 0;
+    for (let i = 0; i < count; i += 1) {
+      const ch = this.pattern[this.pos];
+      if (ch === undefined) {
+        throw new SyntaxError(
+          `Invalid ${label} escape at position ${startPos}`,
+        );
+      }
+      const digit = hexDigitValue(ch);
+      if (digit === -1) {
+        throw new SyntaxError(
+          `Invalid ${label} escape at position ${startPos}`,
+        );
+      }
+      value = value * 16 + digit;
+      this.pos += 1;
+    }
+    return value;
+  }
+
+  private parseUnicodeEscape(): string {
+    if (this.peek() === "{") {
+      const startPos = this.pos - 2;
+      this.consume(); // '{'
+      let value = 0;
+      let digits = 0;
+      while (this.pos < this.pattern.length && this.peek() !== "}") {
+        const ch = this.consume();
+        const digit = hexDigitValue(ch);
+        if (digit === -1) {
+          throw new SyntaxError(
+            `Invalid Unicode escape at position ${startPos}`,
+          );
+        }
+        digits += 1;
+        value = value * 16 + digit;
+        if (value > 0x10ffff) {
+          throw new SyntaxError(
+            `Unicode escape code point out of range at position ${startPos}`,
+          );
+        }
+      }
+      if (digits === 0 || this.peek() !== "}") {
+        throw new SyntaxError(`Invalid Unicode escape at position ${startPos}`);
+      }
+      this.consume(); // '}'
+      return String.fromCodePoint(value);
+    }
+    const codeUnit = this.parseHexDigits(4, "Unicode");
+    return String.fromCharCode(codeUnit);
+  }
+
+  private parseCharEscape(esc: string, inCharClass: boolean): string {
+    const ctrl = unescapeControl(esc);
+    if (ctrl !== null) {
+      return ctrl;
+    }
+    if (inCharClass && esc === "b") {
+      return "\b";
+    }
+    if (esc === "0") {
+      const next = this.peek();
+      if (next !== undefined && isDigit(next)) {
+        throw new SyntaxError(
+          `Octal escape '\\0${next}' is not supported in linear-time regex mode`,
+        );
+      }
+      return "\0";
+    }
+    if (esc === "x") {
+      return String.fromCharCode(this.parseHexDigits(2, "hexadecimal"));
+    }
+    if (esc === "u") {
+      const decoded = this.parseUnicodeEscape();
+      if (inCharClass && decoded.length > 1) {
+        throw new SyntaxError(
+          "Astral Unicode escapes are not supported inside character classes",
+        );
+      }
+      return decoded;
+    }
+    if (esc === "c") {
+      const next = this.peek();
+      if (next === undefined || !isAsciiLetter(next)) {
+        throw new SyntaxError(
+          `Invalid control escape '\\c' at position ${this.pos - 2}`,
+        );
+      }
+      this.consume();
+      return String.fromCharCode(next.charCodeAt(0) % 32);
+    }
+    if (isAsciiAlnum(esc)) {
+      throw new SyntaxError(
+        `Unsupported escape '\\${esc}' in linear-time regex mode`,
+      );
+    }
+    return esc;
+  }
+
   private parseEscapeAtom(): AstNode {
     if (this.pos >= this.pattern.length) {
       throw new SyntaxError("Trailing '\\' in regular expression");
@@ -360,14 +493,24 @@ class RegexParser {
     if (shorthand !== null) {
       return { type: "char", test: shorthand };
     }
-    const ctrl = unescapeControl(esc);
-    if (ctrl !== null) {
+    const resolved = this.parseCharEscape(esc, false);
+    if (resolved.length === 1) {
       return {
         type: "char",
-        test: makeCharPredicate(ctrl, this.caseSensitive),
+        test: makeCharPredicate(resolved, this.caseSensitive),
       };
     }
-    return { type: "char", test: makeCharPredicate(esc, this.caseSensitive) };
+    const parts: AstNode[] = [];
+    for (let i = 0; i < resolved.length; i += 1) {
+      const unit = resolved[i];
+      if (unit !== undefined) {
+        parts.push({
+          type: "char",
+          test: makeCharPredicate(unit, this.caseSensitive),
+        });
+      }
+    }
+    return { type: "concat", parts };
   }
 
   private parseCharClass(): AstNode {
@@ -437,7 +580,7 @@ class RegexParser {
     if (shorthand !== null) {
       return { literal: null, test: shorthand };
     }
-    const literal = unescapeControl(esc) ?? esc;
+    const literal = this.parseCharEscape(esc, true);
     return { literal, test: makeCharPredicate(literal, this.caseSensitive) };
   }
 }

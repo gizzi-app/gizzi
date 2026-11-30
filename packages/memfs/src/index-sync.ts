@@ -140,6 +140,74 @@ interface ParsedMarkdownLinkSpan {
   readonly angleBracketed: boolean;
 }
 
+function skipInlineSpaces(text: string, pos: number): number {
+  let k = pos;
+  while (k < text.length && (text[k] === " " || text[k] === "\t")) {
+    k += 1;
+  }
+  return k;
+}
+
+// Parse an optional CommonMark inline link title ("...", '...', or (...)) on the same line.
+// Returns the index immediately after the closing delimiter, or -1 if invalid.
+function parseMarkdownLinkTitle(mdText: string, start: number): number {
+  const open = mdText[start];
+  const close =
+    open === '"' ? '"' : open === "'" ? "'" : open === "(" ? ")" : null;
+  if (close === null) {
+    return -1;
+  }
+  const n = mdText.length;
+  let k = start + 1;
+  while (k < n) {
+    const ch = mdText[k];
+    if (ch === "\n" || ch === "\r") {
+      return -1;
+    }
+    if (ch === "\\" && k + 1 < n) {
+      const next = mdText[k + 1];
+      if (next === "\n" || next === "\r") {
+        return -1;
+      }
+      k += 2;
+      continue;
+    }
+    if (open === "(" && ch === "(") {
+      return -1;
+    }
+    if (ch === close) {
+      return k + 1;
+    }
+    k += 1;
+  }
+  return -1;
+}
+
+// Consume optional whitespace + optional CommonMark link title + closing ')' after a destination.
+// Returns the index immediately after ')', or -1 if not a valid inline link closure.
+function parseLinkTailAfterDestination(
+  mdText: string,
+  destEnd: number,
+): number {
+  const n = mdText.length;
+  let after = skipInlineSpaces(mdText, destEnd);
+  const hadSeparator = after > destEnd;
+  if (after < n && mdText[after] !== ")") {
+    if (!hadSeparator) {
+      return -1;
+    }
+    const titleEnd = parseMarkdownLinkTitle(mdText, after);
+    if (titleEnd === -1) {
+      return -1;
+    }
+    after = skipInlineSpaces(mdText, titleEnd);
+  }
+  if (after < n && mdText[after] === ")") {
+    return after + 1;
+  }
+  return -1;
+}
+
 function scanMarkdownLinks(mdText: string): ParsedMarkdownLinkSpan[] {
   const spans: ParsedMarkdownLinkSpan[] = [];
   const n = mdText.length;
@@ -150,32 +218,79 @@ function scanMarkdownLinks(mdText: string): ParsedMarkdownLinkSpan[] {
     if (idx === -1) {
       break;
     }
-    let j = idx + 2;
-    while (j < n && (mdText[j] === " " || mdText[j] === "\t")) {
-      j += 1;
+    const j = skipInlineSpaces(mdText, idx + 2);
+    if (j >= n) {
+      break;
     }
-    if (j < n && mdText[j] === "<") {
-      const end = mdText.indexOf(">)", j + 1);
-      if (end !== -1 && !mdText.slice(j + 1, end).includes("\n")) {
-        spans.push({
-          destStart: j,
-          destEnd: end + 1,
-          rawDestination: mdText.slice(j + 1, end).trim(),
-          angleBracketed: true,
-        });
-        i = end + 2;
-        continue;
+
+    if (mdText[j] === "<") {
+      let k = j + 1;
+      let validAngle = false;
+      while (k < n) {
+        const ch = mdText[k];
+        if (ch === "\n" || ch === "\r" || ch === "<") {
+          break;
+        }
+        if (ch === "\\" && k + 1 < n) {
+          const next = mdText[k + 1];
+          if (next === "\n" || next === "\r") {
+            break;
+          }
+          k += 2;
+          continue;
+        }
+        if (ch === ">") {
+          validAngle = true;
+          break;
+        }
+        k += 1;
       }
+      if (validAngle) {
+        const destEnd = k + 1;
+        const linkEnd = parseLinkTailAfterDestination(mdText, destEnd);
+        if (linkEnd !== -1) {
+          const rawDestination = mdText
+            .slice(j + 1, k)
+            .replace(/\\([<>\\])/g, "$1")
+            .trim();
+          spans.push({
+            destStart: j,
+            destEnd,
+            rawDestination,
+            angleBracketed: true,
+          });
+          i = linkEnd;
+          continue;
+        }
+      }
+      i = idx + 2;
+      continue;
     }
 
     let depth = 0;
     let k = j;
-    while (k < n && mdText[k] !== "\n" && mdText[k] !== "\r") {
+    while (k < n) {
       const ch = mdText[k];
-      if (ch === undefined) {
+      if (
+        ch === undefined ||
+        ch === "\n" ||
+        ch === "\r" ||
+        ch === " " ||
+        ch === "\t"
+      ) {
         break;
       }
       if (ch === "\\" && k + 1 < n) {
+        const next = mdText[k + 1];
+        if (
+          next === undefined ||
+          next === "\n" ||
+          next === "\r" ||
+          next === " " ||
+          next === "\t"
+        ) {
+          break;
+        }
         k += 2;
         continue;
       }
@@ -190,22 +305,26 @@ function scanMarkdownLinks(mdText: string): ParsedMarkdownLinkSpan[] {
       k += 1;
     }
 
-    if (k < n && mdText[k] === ")") {
-      const rawDestination = mdText
-        .slice(j, k)
-        .trim()
-        .replace(/\\\(/g, "(")
-        .replace(/\\\)/g, ")");
-      spans.push({
-        destStart: j,
-        destEnd: k,
-        rawDestination,
-        angleBracketed: false,
-      });
-      i = k + 1;
-    } else {
-      i = idx + 2;
+    if (depth === 0) {
+      const destEnd = k;
+      const linkEnd = parseLinkTailAfterDestination(mdText, destEnd);
+      if (linkEnd !== -1) {
+        const rawDestination = mdText
+          .slice(j, destEnd)
+          .trim()
+          .replace(/\\([()\\])/g, "$1");
+        spans.push({
+          destStart: j,
+          destEnd,
+          rawDestination,
+          angleBracketed: false,
+        });
+        i = linkEnd;
+        continue;
+      }
     }
+
+    i = idx + 2;
   }
 
   return spans;
@@ -303,7 +422,7 @@ export function rebaseMarkdownLinks(
       !pathExistsAtRoot(tree, allDirs, cleaned) &&
       pathExistsAtRoot(tree, allDirs, `${sourceDir}/${cleaned}`)
     ) {
-      const rebasedPath = `${sourceDir}/${cleaned}`;
+      const rebasedPath = `${encodeMarkdownLinkPath(sourceDir)}/${cleaned}`;
       const rebasedFull = `${rebasedPath}${fragment}`;
       const needsAngle = span.angleBracketed || /[()\s]/.test(rebasedFull);
       result += needsAngle ? `<${rebasedFull}>` : rebasedFull;

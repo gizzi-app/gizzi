@@ -27,7 +27,12 @@ export {
   parseFrontmatter,
   validateMemoryFrontmatter,
 } from "./frontmatter.ts";
-export { globToRegExp, MAX_GLOB_LENGTH, matchGlob } from "./glob.ts";
+export {
+  type CompiledGlob,
+  compileGlob,
+  MAX_GLOB_LENGTH,
+  matchGlob,
+} from "./glob.ts";
 export {
   buildIndexBlock,
   encodeMarkdownLinkPath,

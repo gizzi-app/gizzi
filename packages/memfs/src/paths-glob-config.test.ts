@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
+  compileGlob,
   effectiveFileCharLimit,
-  globToRegExp,
   isForbiddenWritePath,
   isIgnoredMemoryPath,
   isMemoryFilePath,
@@ -91,7 +91,12 @@ describe("Letta MemFS v2 glob matching", () => {
   it("handles redundant wildcards safely and guards oversized patterns", () => {
     expect(matchGlob("a/b/c/file.md", "**/**/**/**/file.md")).toBe(true);
     expect(matchGlob("projects/foo.md", "projects/***.md")).toBe(true);
-    expect(() => globToRegExp("*".repeat(600))).toThrow(RangeError);
+    expect(matchGlob("projects/notes.md", "projects/**/notes.md")).toBe(true);
+    expect(matchGlob("projects/a/b/notes.md", "projects/**/notes.md")).toBe(
+      true,
+    );
+    expect(matchGlob("projectsx/notes.md", "projects/**/notes.md")).toBe(false);
+    expect(() => compileGlob("*".repeat(600))).toThrow(RangeError);
   });
 });
 

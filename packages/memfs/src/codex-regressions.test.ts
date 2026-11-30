@@ -264,4 +264,181 @@ describe("Codex PR #6 review regressions", () => {
     ).toBe("persist me\n");
     expect(plan.unifiedDiff).toContain("+++ b/__proto__");
   });
+
+  it("8. evaluates separated-wildcard globs in linear time without backtracking blowup", () => {
+    const base = buildInitScaffold();
+    const pattern = `skills/${"*a".repeat(20)}b`;
+    const nonMatchingPath = `skills/${"a".repeat(40)}!`;
+    const matchingPath = `skills/${"a".repeat(40)}b`;
+
+    const cfg = JSON.stringify({
+      version: 1,
+      maxCoreMemoryCharacters: 12000,
+      maxFileCharacters: 8000,
+      maxDepth: 2,
+      readOnlyFiles: [pattern],
+    });
+    const tree = { ...base, ".memfs.config.json": cfg };
+
+    const allowed = planCommit(tree, {
+      writes: [{ path: nonMatchingPath, content: "ok\n" }],
+    });
+    expect(allowed.ok).toBe(true);
+
+    const blocked = planCommit(tree, {
+      writes: [{ path: matchingPath, content: "blocked\n" }],
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.errors.some((e) => e.includes("readOnlyFiles"))).toBe(true);
+  });
+
+  it("9. parses hex/Unicode/control regex escapes faithfully and rejects invalid/unsupported escapes", () => {
+    const tree = { "notes.md": "a x61 u0061 \x00 \x07 end\n" };
+
+    // Hex escape \x61 must match 'a' at column 1, not literal 'x61' at column 3
+    const hex = searchTree(tree, { query: "\\x61", regex: true });
+    expect(hex.error).toBeNull();
+    expect(hex.matches[0]?.column).toBe(1);
+
+    // 4-digit Unicode escape \u0061 must match 'a' at column 1
+    const uni4 = searchTree(tree, { query: "\\u0061", regex: true });
+    expect(uni4.error).toBeNull();
+    expect(uni4.matches[0]?.column).toBe(1);
+
+    // Braced Unicode escape \u{61} must match 'a' at column 1
+    const uniBrace = searchTree(tree, { query: "\\u{61}", regex: true });
+    expect(uniBrace.error).toBeNull();
+    expect(uniBrace.matches[0]?.column).toBe(1);
+
+    // Hex and Unicode escapes inside character classes
+    const inClass = searchTree(tree, { query: "[\\x61-\\u0062]", regex: true });
+    expect(inClass.error).toBeNull();
+    expect(inClass.matches[0]?.column).toBe(1);
+
+    // NUL \0 and control escape \cG (BEL = 0x07)
+    const nul = searchTree(tree, { query: "\\0", regex: true });
+    expect(nul.error).toBeNull();
+    expect(nul.matches[0]?.column).toBe(13);
+
+    const ctrl = searchTree(tree, { query: "\\cG", regex: true });
+    expect(ctrl.error).toBeNull();
+    expect(ctrl.matches[0]?.column).toBe(15);
+
+    // Astral Unicode code point outside character class
+    const astral = searchTree(
+      { "emoji.md": "hi 😀 ok\n" },
+      { query: "\\u{1F600}", regex: true },
+    );
+    expect(astral.error).toBeNull();
+    expect(astral.matches[0]?.column).toBe(4);
+
+    // Malformed or unsupported escapes must return explicit errors instead of matching literals
+    for (const bad of [
+      "\\x6",
+      "\\xZZ",
+      "\\u006",
+      "\\u{110000}",
+      "\\u{}",
+      "\\c1",
+      "\\p{L}",
+      "\\P{Nd}",
+      "\\k<foo>",
+      "\\01",
+      "\\Afoo",
+      "[\\xZZ]",
+      "[\\u{1F600}]",
+      "[\\B]",
+    ]) {
+      const compiled = compileLinearRegex(bad, true);
+      expect(compiled.error).not.toBeNull();
+    }
+  });
+
+  it("10. separates optional Markdown link titles from destinations during doctor validation and rebasing", () => {
+    const base = buildInitScaffold();
+    const plan = planCommit(base, {
+      autoIndex: false,
+      writes: [
+        {
+          path: "projects/MEMORY.md",
+          content: [
+            'Project overview; see [notes](notes.md "Notes"), [single](notes.md \'Single\'), [paren](notes.md (Paren)), and [angled](<spaced note.md> "Spaced").',
+            "",
+            "<!-- MEMFS_INDEX_START -->",
+            '- [`notes`](projects/notes.md "Notes")',
+            "<!-- MEMFS_INDEX_END -->",
+            "",
+          ].join("\n"),
+        },
+        {
+          path: "projects/notes.md",
+          content: "---\nname: notes\ndescription: Notes.\n---\n\nBody.\n",
+        },
+        {
+          path: "projects/spaced note.md",
+          content:
+            "---\nname: spaced-note\ndescription: Spaced note.\n---\n\nBody.\n",
+        },
+      ],
+    });
+
+    expect(plan.ok).toBe(true);
+    expect(plan.errors).toEqual([]);
+
+    // With autoIndex enabled, rebasing preserves the link title while rewriting only the destination
+    const rebased = planCommit(base, {
+      writes: [
+        {
+          path: "projects/MEMORY.md",
+          content:
+            "Overview with [notes](notes.md#arch \"Arch notes\") and [angled](<spaced note.md> 'Title').\n\n<!-- MEMFS_INDEX_START -->\n<!-- MEMFS_INDEX_END -->\n",
+        },
+        {
+          path: "projects/notes.md",
+          content: "---\nname: notes\ndescription: Notes.\n---\n\nBody.\n",
+        },
+        {
+          path: "projects/spaced note.md",
+          content:
+            "---\nname: spaced-note\ndescription: Spaced note.\n---\n\nBody.\n",
+        },
+      ],
+    });
+
+    expect(rebased.ok).toBe(true);
+    expect(rebased.nextTree["MEMORY.md"]).toContain(
+      '[notes](projects/notes.md#arch "Arch notes")',
+    );
+    expect(rebased.nextTree["MEMORY.md"]).toContain(
+      "[angled](<projects/spaced note.md> 'Title')",
+    );
+  });
+
+  it("11. preserves original column offsets during case-insensitive search when lowercasing expands characters", () => {
+    const res = searchTree({ "human.md": "İ PKCE\n" }, { query: "PKCE" });
+    expect(res.error).toBeNull();
+    expect(res.matches).toEqual([
+      {
+        path: "human.md",
+        line: 1,
+        column: 3,
+        text: "İ PKCE",
+      },
+    ]);
+
+    // Matching the expanding character itself reports column 1, and skips partial mid-char splits
+    const matchDotI = searchTree({ "human.md": "İ PKCE\n" }, { query: "İ" });
+    expect(matchDotI.matches[0]?.column).toBe(1);
+
+    const matchPlainI = searchTree({ "human.md": "İ i\n" }, { query: "i" });
+    expect(matchPlainI.matches[0]?.column).toBe(3);
+
+    // Regex mode also returns exact original column 3
+    const regexRes = searchTree(
+      { "human.md": "İ PKCE\n" },
+      { query: "pkce", regex: true },
+    );
+    expect(regexRes.error).toBeNull();
+    expect(regexRes.matches[0]?.column).toBe(3);
+  });
 });

@@ -100,6 +100,66 @@ export function listTree(
   return entries;
 }
 
+function isAsciiOnly(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) >= 128) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Find the 0-based UTF-16 index in `lineText` of a case-insensitive literal match
+ * for `needleLower` (`query.toLowerCase()`), mapping lowercased indices back to
+ * original string offsets when Unicode case-folding expands characters (e.g. `'İ'`).
+ */
+function findCaseInsensitiveIndex(
+  lineText: string,
+  needleLower: string,
+): number {
+  if (isAsciiOnly(lineText)) {
+    return lineText.toLowerCase().indexOf(needleLower);
+  }
+
+  let folded = "";
+  const origIndices: number[] = [];
+
+  for (let i = 0; i < lineText.length; ) {
+    const cp = lineText.codePointAt(i);
+    if (cp === undefined) {
+      break;
+    }
+    const step = cp > 0xffff ? 2 : 1;
+    const chunk = step === 2 ? lineText.slice(i, i + 2) : (lineText[i] ?? "");
+    const lower = chunk.toLowerCase();
+    folded += lower;
+    for (let j = 0; j < lower.length; j += 1) {
+      origIndices.push(i);
+    }
+    i += step;
+  }
+
+  let searchFrom = 0;
+  while (searchFrom <= folded.length - needleLower.length) {
+    const idx = folded.indexOf(needleLower, searchFrom);
+    if (idx === -1) {
+      return -1;
+    }
+    const startOk = idx === 0 || origIndices[idx] !== origIndices[idx - 1];
+    const endIdx = idx + needleLower.length;
+    const endOk =
+      endIdx === folded.length ||
+      origIndices[endIdx] !== origIndices[endIdx - 1];
+    if (startOk && endOk) {
+      return origIndices[idx] ?? -1;
+    }
+    searchFrom = idx + 1;
+  }
+
+  return -1;
+}
+
 /**
  * Search across memory files (and optionally `skills/**`) using literal substring
  * or guaranteed linear-time Thompson NFA regular expression matching.
@@ -166,8 +226,9 @@ export function searchTree(
           col = idx + 1;
         }
       } else {
-        const haystack = caseSensitive ? lineText : lineText.toLowerCase();
-        const idx = haystack.indexOf(needle);
+        const idx = caseSensitive
+          ? lineText.indexOf(needle)
+          : findCaseInsensitiveIndex(lineText, needle);
         if (idx !== -1) {
           col = idx + 1;
         }
