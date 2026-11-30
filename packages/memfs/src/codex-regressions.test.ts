@@ -113,7 +113,7 @@ describe("Codex PR #6 review regressions", () => {
     // Earlier line changes AND final line gains a trailing newline
     const diffGain = generateUnifiedDiff("file.md", "a\nb", "A\nb\n");
     expect(diffGain).toBe(
-      [
+      `${[
         "--- a/file.md",
         "+++ b/file.md",
         "@@ -1,2 +1,2 @@",
@@ -122,13 +122,13 @@ describe("Codex PR #6 review regressions", () => {
         "\\ No newline at end of file",
         "+A",
         "+b",
-      ].join("\n"),
+      ].join("\n")}\n`,
     );
 
     // Earlier line changes AND final line loses a trailing newline
     const diffLose = generateUnifiedDiff("file.md", "a\nb\n", "A\nb");
     expect(diffLose).toBe(
-      [
+      `${[
         "--- a/file.md",
         "+++ b/file.md",
         "@@ -1,2 +1,2 @@",
@@ -137,13 +137,13 @@ describe("Codex PR #6 review regressions", () => {
         "+A",
         "+b",
         "\\ No newline at end of file",
-      ].join("\n"),
+      ].join("\n")}\n`,
     );
 
     // Earlier line changes AND both versions lack trailing newline on final equal context line
     const diffBothNoNl = generateUnifiedDiff("file.md", "a\nb", "A\nb");
     expect(diffBothNoNl).toBe(
-      [
+      `${[
         "--- a/file.md",
         "+++ b/file.md",
         "@@ -1,2 +1,2 @@",
@@ -151,7 +151,7 @@ describe("Codex PR #6 review regressions", () => {
         "+A",
         " b",
         "\\ No newline at end of file",
-      ].join("\n"),
+      ].join("\n")}\n`,
     );
   });
 
@@ -547,5 +547,145 @@ describe("Codex PR #6 review regressions", () => {
       writes: [{ path: "skills/a/.gitkeep", content: "" }],
     });
     expect(okDotfile.ok).toBe(true);
+  });
+
+  it("15. ignores Markdown link examples inside inline code spans, fenced code blocks, and HTML comments", () => {
+    const base = buildInitScaffold();
+    const plan = planCommit(base, {
+      autoIndex: false,
+      writes: [
+        {
+          path: "projects/MEMORY.md",
+          content: [
+            "Examples use `[label](missing.md)` and ``code `[inner](nope.md)` span`` syntax.",
+            "",
+            "<!-- comment [ignored](commented-out.md) -->",
+            "",
+            "```markdown",
+            "- [fenced](does-not-exist.md)",
+            "```",
+            "",
+            "~~~md",
+            "- [tilde-fenced](also-missing.md)",
+            "~~~",
+            "",
+            "<!-- MEMFS_INDEX_START -->",
+            "- [`notes`](projects/notes.md) — Real link with inline code label.",
+            "<!-- MEMFS_INDEX_END -->",
+            "",
+          ].join("\n"),
+        },
+        {
+          path: "projects/notes.md",
+          content: "---\nname: notes\ndescription: Notes.\n---\n\nBody.\n",
+        },
+      ],
+    });
+
+    expect(plan.ok).toBe(true);
+    expect(plan.errors).toEqual([]);
+
+    // Active broken links outside code/comments are still caught
+    const brokenAfterCode = planCommit(base, {
+      autoIndex: false,
+      writes: [
+        {
+          path: "projects/MEMORY.md",
+          content:
+            "Use `[ok](example.md)` in code, but [real-broken](still-missing.md) outside.\n",
+        },
+      ],
+    });
+    expect(brokenAfterCode.ok).toBe(false);
+    expect(
+      brokenAfterCode.errors.some((e) => e.includes("still-missing.md")),
+    ).toBe(true);
+    expect(brokenAfterCode.errors.some((e) => e.includes("example.md"))).toBe(
+      false,
+    );
+  });
+
+  it("16. records __proto__ frontmatter fields as own properties so validation rejects extra and duplicate keys", () => {
+    const base = buildInitScaffold();
+    const extraProto = planCommit(base, {
+      writes: [
+        {
+          path: "projects/proto.md",
+          content:
+            "---\nname: proto\ndescription: Proto test.\n__proto__: injected\n---\n\nBody.\n",
+        },
+      ],
+    });
+    expect(extraProto.ok).toBe(false);
+    expect(
+      extraProto.errors.some((e) =>
+        e.includes("exactly 'name' and 'description'"),
+      ),
+    ).toBe(true);
+
+    const dupProto = planCommit(base, {
+      writes: [
+        {
+          path: "projects/dup-proto.md",
+          content:
+            "---\n__proto__: one\n__proto__: two\nname: p\ndescription: d\n---\n\nBody.\n",
+        },
+      ],
+    });
+    expect(dupProto.ok).toBe(false);
+    expect(
+      dupProto.errors.some((e) =>
+        e.includes("Duplicate frontmatter key '__proto__'"),
+      ),
+    ).toBe(true);
+  });
+
+  it("17. matches Unicode whitespace (NBSP, ideographic/em spaces) with regex \\s and excludes it from \\S", () => {
+    const nbsp = searchTree(
+      { "human.md": "hello\u00a0world\n" },
+      { query: "hello\\s+world", regex: true },
+    );
+    expect(nbsp.error).toBeNull();
+    expect(nbsp.matches).toEqual([
+      { path: "human.md", line: 1, column: 1, text: "hello\u00a0world" },
+    ]);
+
+    const nonWs = searchTree(
+      { "human.md": "\u00a0\u2003\u3000\n" },
+      { query: "\\S", regex: true },
+    );
+    expect(nonWs.error).toBeNull();
+    expect(nonWs.matches).toEqual([]);
+
+    const wideSpaces = searchTree(
+      { "human.md": "a\u2003b\u3000c\n" },
+      { query: "a[\\s]b\\sc", regex: true },
+    );
+    expect(wideSpaces.error).toBeNull();
+    expect(wideSpaces.matches[0]?.column).toBe(1);
+  });
+
+  it("18. terminates serialized unified diffs with a trailing newline for single and multi-file patches", () => {
+    const single = generateUnifiedDiff("test.txt", null, "hello\n");
+    expect(single.endsWith("\n")).toBe(true);
+    expect(single).toBe(
+      "--- /dev/null\n+++ b/test.txt\n@@ -0,0 +1 @@\n+hello\n",
+    );
+
+    const emptyCreation = generateUnifiedDiff("empty.txt", null, "");
+    expect(emptyCreation).toBe("--- /dev/null\n+++ b/empty.txt\n");
+
+    const base = buildInitScaffold();
+    const plan = planCommit(base, {
+      writes: [
+        {
+          path: "projects/new.md",
+          content: "---\nname: new\ndescription: New note.\n---\n\nHello.\n",
+        },
+      ],
+    });
+    expect(plan.ok).toBe(true);
+    expect(plan.unifiedDiff.endsWith("\n")).toBe(true);
+    expect(plan.unifiedDiff).not.toContain("\n\n--- ");
   });
 });

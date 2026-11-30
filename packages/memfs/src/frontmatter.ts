@@ -37,7 +37,7 @@ export function parseFrontmatter(text: string): ParsedFrontmatter {
     };
   }
 
-  const metadata: Record<string, string> = {};
+  const metadata = Object.create(null) as Record<string, string>;
   for (let i = 1; i < endIdx; i += 1) {
     const rawLine = lines[i] ?? "";
     const stripped = rawLine.trim();

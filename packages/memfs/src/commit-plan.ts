@@ -151,7 +151,7 @@ export function planCommit(
     additions,
     deletions,
     autoIndexedPaths,
-    unifiedDiff: diffChunks.join("\n"),
+    unifiedDiff: diffChunks.join(""),
     nextTree,
   };
 }

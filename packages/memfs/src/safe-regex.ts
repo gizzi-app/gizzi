@@ -71,15 +71,10 @@ function hexDigitValue(ch: string): number {
   return -1;
 }
 
+const SINGLE_CHAR_WHITESPACE_RE = /^\s$/;
+
 function isWhitespace(ch: string): boolean {
-  return (
-    ch === " " ||
-    ch === "\t" ||
-    ch === "\n" ||
-    ch === "\r" ||
-    ch === "\f" ||
-    ch === "\v"
-  );
+  return ch.length === 1 && SINGLE_CHAR_WHITESPACE_RE.test(ch);
 }
 
 function foldChar(ch: string): string {
@@ -334,7 +329,11 @@ class RegexParser {
       case "$":
         return { type: "anchor", anchor: "end" };
       case ".":
-        return { type: "char", test: (c) => c !== "\n" && c !== "\r" };
+        return {
+          type: "char",
+          test: (c) =>
+            c !== "\n" && c !== "\r" && c !== "\u2028" && c !== "\u2029",
+        };
       case "(":
         return this.parseGroup();
       case "[":

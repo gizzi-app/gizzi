@@ -208,16 +208,189 @@ function parseLinkTailAfterDestination(
   return -1;
 }
 
+// Match a CommonMark opening code fence (0-3 leading spaces + >=3 backticks or tildes).
+// Backtick fence info strings cannot contain '`'.
+function matchOpeningFence(
+  mdText: string,
+  lineStart: number,
+): { fenceChar: string; fenceLen: number; nextLineStart: number } | null {
+  const n = mdText.length;
+  let k = lineStart;
+  let spaces = 0;
+  while (k < n && mdText[k] === " " && spaces < 3) {
+    k += 1;
+    spaces += 1;
+  }
+  const fenceChar = mdText[k];
+  if (fenceChar !== "`" && fenceChar !== "~") {
+    return null;
+  }
+  let fenceLen = 0;
+  while (k < n && mdText[k] === fenceChar) {
+    k += 1;
+    fenceLen += 1;
+  }
+  if (fenceLen < 3) {
+    return null;
+  }
+  while (k < n && mdText[k] !== "\n") {
+    if (fenceChar === "`" && mdText[k] === "`") {
+      return null;
+    }
+    k += 1;
+  }
+  return {
+    fenceChar,
+    fenceLen,
+    nextLineStart: k < n ? k + 1 : n,
+  };
+}
+
+function skipFencedCodeBlock(
+  mdText: string,
+  contentStart: number,
+  fenceChar: string,
+  fenceLen: number,
+): number {
+  const n = mdText.length;
+  let lineStart = contentStart;
+  while (lineStart < n) {
+    const nl = mdText.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? n : nl;
+    const nextLineStart = nl === -1 ? n : nl + 1;
+
+    let k = lineStart;
+    let spaces = 0;
+    while (k < lineEnd && mdText[k] === " " && spaces < 3) {
+      k += 1;
+      spaces += 1;
+    }
+    let count = 0;
+    while (k < lineEnd && mdText[k] === fenceChar) {
+      k += 1;
+      count += 1;
+    }
+    if (count >= fenceLen) {
+      while (
+        k < lineEnd &&
+        (mdText[k] === " " || mdText[k] === "\t" || mdText[k] === "\r")
+      ) {
+        k += 1;
+      }
+      if (k === lineEnd) {
+        return nextLineStart;
+      }
+    }
+    lineStart = nextLineStart;
+  }
+  return n;
+}
+
+function findClosingBackticks(
+  mdText: string,
+  startAfterOpen: number,
+  tickLen: number,
+  unmatchedUntil: Map<number, number>,
+): number {
+  const cachedLimit = unmatchedUntil.get(tickLen);
+  if (cachedLimit !== undefined && startAfterOpen < cachedLimit) {
+    return -1;
+  }
+  const n = mdText.length;
+  let k = startAfterOpen;
+  while (k < n) {
+    const ch = mdText[k];
+    if (ch === "\n") {
+      let p = k + 1;
+      while (
+        p < n &&
+        (mdText[p] === " " || mdText[p] === "\t" || mdText[p] === "\r")
+      ) {
+        p += 1;
+      }
+      if (p < n && mdText[p] === "\n") {
+        unmatchedUntil.set(tickLen, p);
+        return -1;
+      }
+      k += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 0;
+      while (k + run < n && mdText[k + run] === "`") {
+        run += 1;
+      }
+      if (run === tickLen) {
+        return k + run;
+      }
+      k += run;
+      continue;
+    }
+    k += 1;
+  }
+  unmatchedUntil.set(tickLen, n);
+  return -1;
+}
+
 function scanMarkdownLinks(mdText: string): ParsedMarkdownLinkSpan[] {
   const spans: ParsedMarkdownLinkSpan[] = [];
   const n = mdText.length;
+  const unmatchedTicks = new Map<number, number>();
   let i = 0;
 
   while (i < n) {
-    const idx = mdText.indexOf("](", i);
-    if (idx === -1) {
-      break;
+    // 1. Skip fenced code blocks (``` / ~~~) at line starts
+    if (i === 0 || mdText[i - 1] === "\n") {
+      const fence = matchOpeningFence(mdText, i);
+      if (fence !== null) {
+        i = skipFencedCodeBlock(
+          mdText,
+          fence.nextLineStart,
+          fence.fenceChar,
+          fence.fenceLen,
+        );
+        continue;
+      }
     }
+
+    const ch = mdText[i];
+
+    // 2. Skip HTML comments (<!-- ... -->)
+    if (ch === "<" && mdText.startsWith("<!--", i)) {
+      const closeComment = mdText.indexOf("-->", i + 4);
+      i = closeComment === -1 ? n : closeComment + 3;
+      continue;
+    }
+
+    // 3. Skip backslash-escaped punctuation outside code spans (e.g. \`, \])
+    if (ch === "\\" && i + 1 < n) {
+      i += 2;
+      continue;
+    }
+
+    // 4. Skip inline code spans (`...`, ``...``)
+    if (ch === "`") {
+      let tickLen = 0;
+      while (i + tickLen < n && mdText[i + tickLen] === "`") {
+        tickLen += 1;
+      }
+      const closeIdx = findClosingBackticks(
+        mdText,
+        i + tickLen,
+        tickLen,
+        unmatchedTicks,
+      );
+      i = closeIdx !== -1 ? closeIdx : i + tickLen;
+      continue;
+    }
+
+    // 5. Parse inline Markdown link destinations `](...)`
+    if (ch !== "]" || mdText[i + 1] !== "(") {
+      i += 1;
+      continue;
+    }
+
+    const idx = i;
     const j = skipInlineSpaces(mdText, idx + 2);
     if (j >= n) {
       break;
@@ -227,11 +400,11 @@ function scanMarkdownLinks(mdText: string): ParsedMarkdownLinkSpan[] {
       let k = j + 1;
       let validAngle = false;
       while (k < n) {
-        const ch = mdText[k];
-        if (ch === "\n" || ch === "\r" || ch === "<") {
+        const cur = mdText[k];
+        if (cur === "\n" || cur === "\r" || cur === "<") {
           break;
         }
-        if (ch === "\\" && k + 1 < n) {
+        if (cur === "\\" && k + 1 < n) {
           const next = mdText[k + 1];
           if (next === "\n" || next === "\r") {
             break;
@@ -239,7 +412,7 @@ function scanMarkdownLinks(mdText: string): ParsedMarkdownLinkSpan[] {
           k += 2;
           continue;
         }
-        if (ch === ">") {
+        if (cur === ">") {
           validAngle = true;
           break;
         }
@@ -270,17 +443,17 @@ function scanMarkdownLinks(mdText: string): ParsedMarkdownLinkSpan[] {
     let depth = 0;
     let k = j;
     while (k < n) {
-      const ch = mdText[k];
+      const cur = mdText[k];
       if (
-        ch === undefined ||
-        ch === "\n" ||
-        ch === "\r" ||
-        ch === " " ||
-        ch === "\t"
+        cur === undefined ||
+        cur === "\n" ||
+        cur === "\r" ||
+        cur === " " ||
+        cur === "\t"
       ) {
         break;
       }
-      if (ch === "\\" && k + 1 < n) {
+      if (cur === "\\" && k + 1 < n) {
         const next = mdText[k + 1];
         if (
           next === undefined ||
@@ -294,9 +467,9 @@ function scanMarkdownLinks(mdText: string): ParsedMarkdownLinkSpan[] {
         k += 2;
         continue;
       }
-      if (ch === "(") {
+      if (cur === "(") {
         depth += 1;
-      } else if (ch === ")") {
+      } else if (cur === ")") {
         if (depth === 0) {
           break;
         }

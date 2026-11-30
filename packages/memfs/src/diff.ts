@@ -248,7 +248,7 @@ export function generateUnifiedDiff(
   const header = [`--- ${oldLabel}`, `+++ ${newLabel}`];
   const firstChanged = changedIndices[0];
   if (firstChanged === undefined) {
-    return header.join("\n");
+    return `${header.join("\n")}\n`;
   }
 
   // Group changed indices into hunks separated by more than 2 * CONTEXT_LINES equal lines
@@ -309,5 +309,5 @@ export function generateUnifiedDiff(
     }
   }
 
-  return out.join("\n");
+  return `${out.join("\n")}\n`;
 }
