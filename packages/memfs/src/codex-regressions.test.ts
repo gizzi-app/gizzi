@@ -441,4 +441,111 @@ describe("Codex PR #6 review regressions", () => {
     expect(regexRes.error).toBeNull();
     expect(regexRes.matches[0]?.column).toBe(3);
   });
+
+  it("12. normalizes parent-relative (../ and ./) Markdown links in doctor validation and summary rebasing", () => {
+    const base = buildInitScaffold();
+
+    // Parent-relative link [human](../human.md) in projects/MEMORY.md with autoIndex: false
+    const manualPlan = planCommit(base, {
+      autoIndex: false,
+      writes: [
+        {
+          path: "projects/MEMORY.md",
+          content:
+            "See [human](../human.md) and [local](./notes.md).\n\n<!-- MEMFS_INDEX_START -->\n- [`notes`](projects/notes.md)\n<!-- MEMFS_INDEX_END -->\n",
+        },
+        {
+          path: "projects/notes.md",
+          content: "---\nname: notes\ndescription: Notes.\n---\n\nBody.\n",
+        },
+      ],
+    });
+    expect(manualPlan.ok).toBe(true);
+    expect(manualPlan.errors).toEqual([]);
+
+    // Rebased into root MEMORY.md: ../human.md -> human.md, ./notes.md -> projects/notes.md
+    const autoPlan = planCommit(base, {
+      writes: [
+        {
+          path: "projects/MEMORY.md",
+          content:
+            "See [human](../human.md#bio) and [local](./notes.md).\n\n<!-- MEMFS_INDEX_START -->\n<!-- MEMFS_INDEX_END -->\n",
+        },
+        {
+          path: "projects/notes.md",
+          content: "---\nname: notes\ndescription: Notes.\n---\n\nBody.\n",
+        },
+      ],
+    });
+    expect(autoPlan.ok).toBe(true);
+    expect(autoPlan.errors).toEqual([]);
+    expect(autoPlan.nextTree["MEMORY.md"]).toContain("[human](human.md#bio)");
+    expect(autoPlan.nextTree["MEMORY.md"]).toContain(
+      "[local](projects/notes.md)",
+    );
+
+    // Escaping above repository root must still be rejected as broken
+    const escapedPlan = planCommit(base, {
+      autoIndex: false,
+      writes: [
+        {
+          path: "projects/MEMORY.md",
+          content: "Bad [escape](../../etc/passwd).\n",
+        },
+      ],
+    });
+    expect(escapedPlan.ok).toBe(false);
+    expect(escapedPlan.errors.some((e) => e.includes("broken link"))).toBe(
+      true,
+    );
+  });
+
+  it("13. preserves contextual case folding (Greek final sigma) while mapping original offsets", () => {
+    const exact = searchTree({ "human.md": "ΟΣ" }, { query: "ΟΣ" });
+    expect(exact.error).toBeNull();
+    expect(exact.matches).toEqual([
+      { path: "human.md", line: 1, column: 1, text: "ΟΣ" },
+    ]);
+
+    const lowerFinal = searchTree({ "human.md": "ΟΣ" }, { query: "ος" });
+    expect(lowerFinal.matches[0]?.column).toBe(1);
+
+    const medial = searchTree({ "human.md": "ΟΣA" }, { query: "ΟΣ" });
+    expect(medial.matches[0]?.column).toBe(1);
+
+    const combined = searchTree({ "human.md": "İ ΟΣ PKCE" }, { query: "ΟΣ" });
+    expect(combined.matches[0]?.column).toBe(3);
+
+    const regexFinal = searchTree(
+      { "human.md": "ΟΣ" },
+      { query: "ος", regex: true },
+    );
+    expect(regexFinal.error).toBeNull();
+    expect(regexFinal.matches[0]?.column).toBe(1);
+  });
+
+  it("14. rejects nested .git metadata path components at any depth", () => {
+    const base = buildInitScaffold();
+    for (const forbidden of [
+      "skills/a/.git/config",
+      "skills/a/.git",
+      "projects/.GIT/HEAD",
+      ".GitHub/Workflows/ci.yml",
+    ]) {
+      const res = planCommit(base, {
+        writes: [{ path: forbidden, content: "hello\n" }],
+      });
+      expect(res.ok).toBe(false);
+      expect(res.additions).toEqual([]);
+      expect(res.errors.some((e) => e.includes("path is forbidden"))).toBe(
+        true,
+      );
+    }
+
+    // Legitimate dotfiles like .gitignore inside skills/ remain permitted
+    const okDotfile = planCommit(base, {
+      writes: [{ path: "skills/a/.gitkeep", content: "" }],
+    });
+    expect(okDotfile.ok).toBe(true);
+  });
 });

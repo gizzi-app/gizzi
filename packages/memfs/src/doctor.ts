@@ -13,10 +13,11 @@ import {
   iterMemoryFiles,
   listAllMemoryDirs,
   listDirectMemorySubdirs,
-  safeDecodeUriPath,
+  resolveExistingLinkTarget,
 } from "./index-sync.ts";
 import {
   baseName,
+  hasGitMetadataSegment,
   isMemoryFilePath,
   isValidRelPath,
   MEMFS_CONFIG_PATH,
@@ -38,31 +39,7 @@ function targetExistsInTree(
   dirPath: string,
   rawTarget: string,
 ): boolean {
-  const cleaned = rawTarget.replace(/^\.\//, "").replace(/\/+$/, "");
-  if (cleaned.length === 0) {
-    return false;
-  }
-
-  const candidates = [cleaned];
-  const decoded = safeDecodeUriPath(cleaned);
-  if (decoded !== cleaned) {
-    candidates.push(decoded);
-  }
-
-  // Per MemFS v2, links in MEMORY.md resolve root-relative first, then directory-relative
-  for (const candidate of candidates) {
-    if (Object.hasOwn(tree, candidate) || dirsSet.has(candidate)) {
-      return true;
-    }
-    if (dirPath !== "") {
-      const dirRelative = `${dirPath}/${candidate}`;
-      if (Object.hasOwn(tree, dirRelative) || dirsSet.has(dirRelative)) {
-        return true;
-      }
-    }
-  }
-
-  return false;
+  return resolveExistingLinkTarget(tree, dirsSet, dirPath, rawTarget) !== null;
 }
 
 /**
@@ -284,7 +261,7 @@ export function runDoctor(
 
   let totalBytes = 0;
   for (const [relPath, content] of Object.entries(tree)) {
-    if (relPath === ".git" || relPath.startsWith(".git/")) {
+    if (hasGitMetadataSegment(relPath)) {
       continue;
     }
     totalBytes += utf8ByteLength(content);

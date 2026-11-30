@@ -356,26 +356,112 @@ function buildAllTreeDirsSet(tree: MemoryTree): Set<string> {
   return dirs;
 }
 
-function pathExistsAtRoot(
+/**
+ * Resolve POSIX `.` and `..` segments in `target` relative to `baseDir` (`""` for repo root).
+ * Returns a normalized repo-relative POSIX path without trailing slashes, or `null` when
+ * empty, root-anchored (`/...`), or traversing above the repository root.
+ */
+export function resolveRepoLinkPath(
+  baseDir: string,
+  target: string,
+): string | null {
+  const trimmed = target.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("/")) {
+    return null;
+  }
+  const stack = baseDir === "" ? [] : baseDir.split("/");
+  for (const segment of trimmed.split("/")) {
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      if (stack.length === 0) {
+        return null;
+      }
+      stack.pop();
+      continue;
+    }
+    stack.push(segment);
+  }
+  return stack.length === 0 ? null : stack.join("/");
+}
+
+function findExistingTreeTarget(
   tree: MemoryTree,
   allDirs: ReadonlySet<string>,
-  rawPath: string,
-): boolean {
-  const cleaned = rawPath.replace(/^\.\//, "").replace(/\/+$/, "");
-  if (cleaned.length === 0) {
-    return false;
+  normalizedPath: string | null,
+): string | null {
+  if (normalizedPath === null) {
+    return null;
   }
-  if (Object.hasOwn(tree, cleaned) || allDirs.has(cleaned)) {
-    return true;
+  if (Object.hasOwn(tree, normalizedPath) || allDirs.has(normalizedPath)) {
+    return normalizedPath;
   }
-  const decoded = safeDecodeUriPath(cleaned);
-  return Object.hasOwn(tree, decoded) || allDirs.has(decoded);
+  const decoded = safeDecodeUriPath(normalizedPath);
+  if (
+    decoded !== normalizedPath &&
+    (Object.hasOwn(tree, decoded) || allDirs.has(decoded))
+  ) {
+    return decoded;
+  }
+  return null;
 }
 
 /**
- * Rebase directory-relative Markdown links found in a copied summary paragraph
- * (from `sourceDir`) into repository-relative destinations so parent `MEMORY.md`
- * files do not inherit broken relative links.
+ * Resolve a Markdown link path from `dirPath` (`""` for root) to an existing file
+ * or directory path in `tree`, handling POSIX `.` / `..` segments and URI percent-encoding.
+ * Explicit `./` and `../` links resolve relative to `dirPath` first; bare paths follow
+ * MemFS v2 precedence (root-relative first, then directory-relative).
+ */
+export function resolveExistingLinkTarget(
+  tree: MemoryTree,
+  allDirs: ReadonlySet<string>,
+  dirPath: string,
+  rawTarget: string,
+): string | null {
+  const trimmed = rawTarget.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("/")) {
+    return null;
+  }
+
+  const explicitRelative =
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../") ||
+    trimmed === "." ||
+    trimmed === "..";
+
+  if (explicitRelative) {
+    return findExistingTreeTarget(
+      tree,
+      allDirs,
+      resolveRepoLinkPath(dirPath, trimmed),
+    );
+  }
+
+  const atRoot = findExistingTreeTarget(
+    tree,
+    allDirs,
+    resolveRepoLinkPath("", trimmed),
+  );
+  if (atRoot !== null) {
+    return atRoot;
+  }
+
+  if (dirPath !== "") {
+    return findExistingTreeTarget(
+      tree,
+      allDirs,
+      resolveRepoLinkPath(dirPath, trimmed),
+    );
+  }
+
+  return null;
+}
+
+/**
+ * Rebase directory-relative Markdown links (including `./` and `../`) found in a
+ * copied summary paragraph (from `sourceDir`) into normalized repository-relative
+ * destinations so parent `MEMORY.md` files do not inherit broken relative links.
  */
 export function rebaseMarkdownLinks(
   text: string,
@@ -415,14 +501,27 @@ export function rebaseMarkdownLinks(
       hashIdx === -1 ? rawDest : rawDest.slice(0, hashIdx)
     ).trim();
     const fragment = hashIdx === -1 ? "" : rawDest.slice(hashIdx);
-    const cleaned = pathPart.replace(/^\.\//, "");
+
+    const resolvedFromSource = resolveExistingLinkTarget(
+      tree,
+      allDirs,
+      sourceDir,
+      pathPart,
+    );
+    const resolvedFromRoot = resolveExistingLinkTarget(
+      tree,
+      allDirs,
+      "",
+      pathPart,
+    );
 
     if (
-      cleaned.length > 0 &&
-      !pathExistsAtRoot(tree, allDirs, cleaned) &&
-      pathExistsAtRoot(tree, allDirs, `${sourceDir}/${cleaned}`)
+      resolvedFromSource !== null &&
+      resolvedFromRoot !== resolvedFromSource
     ) {
-      const rebasedPath = `${encodeMarkdownLinkPath(sourceDir)}/${cleaned}`;
+      const trailingSlash =
+        pathPart.endsWith("/") && allDirs.has(resolvedFromSource) ? "/" : "";
+      const rebasedPath = `${encodeMarkdownLinkPath(resolvedFromSource)}${trailingSlash}`;
       const rebasedFull = `${rebasedPath}${fragment}`;
       const needsAngle = span.angleBracketed || /[()\s]/.test(rebasedFull);
       result += needsAngle ? `<${rebasedFull}>` : rebasedFull;

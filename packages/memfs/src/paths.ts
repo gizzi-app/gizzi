@@ -107,15 +107,25 @@ export function isMemoryIndexPath(relPath: string): boolean {
 }
 
 /**
+ * Return true when any path component is `.git` (case-insensitive to match Git's
+ * cross-platform metadata protections on macOS/Windows filesystems).
+ */
+export function hasGitMetadataSegment(relPath: string): boolean {
+  return splitPath(relPath).some((part) => part.toLowerCase() === ".git");
+}
+
+/**
  * Paths blocked from agent writes/deletions as defense-in-depth
- * (matches GitHub App omission of `Workflows` permission and git metadata protection).
+ * (matches GitHub App omission of `Workflows` permission and Git's own rejection
+ * of `.git` metadata directories at any depth).
  */
 export function isForbiddenWritePath(relPath: string): boolean {
+  if (hasGitMetadataSegment(relPath)) {
+    return true;
+  }
+  const lower = relPath.toLowerCase();
   return (
-    relPath === ".git" ||
-    relPath.startsWith(".git/") ||
-    relPath === ".github/workflows" ||
-    relPath.startsWith(".github/workflows/")
+    lower === ".github/workflows" || lower.startsWith(".github/workflows/")
   );
 }
 

@@ -1,6 +1,7 @@
 import { extractFileDescription } from "./frontmatter.ts";
 import {
   baseName,
+  hasGitMetadataSegment,
   isIgnoredMemoryPath,
   isSkillPath,
   MEMFS_CONFIG_PATH,
@@ -64,7 +65,7 @@ export function listTree(
   const entries: ListEntry[] = [];
 
   for (const relPath of Object.keys(tree).sort()) {
-    if (relPath === ".git" || relPath.startsWith(".git/")) {
+    if (hasGitMetadataSegment(relPath)) {
       continue;
     }
     if (
@@ -110,19 +111,28 @@ function isAsciiOnly(text: string): boolean {
 }
 
 /**
+ * Whole-string Unicode case folding: preserves contextual lowercasing rules
+ * (such as Greek word-final sigma) and normalizes final sigma (`ς` -> `σ`)
+ * per Unicode CaseFolding so medial/final sigma match consistently.
+ */
+function foldCase(text: string): string {
+  return text.toLowerCase().replace(/ς/g, "σ");
+}
+
+/**
  * Find the 0-based UTF-16 index in `lineText` of a case-insensitive literal match
- * for `needleLower` (`query.toLowerCase()`), mapping lowercased indices back to
- * original string offsets when Unicode case-folding expands characters (e.g. `'İ'`).
+ * for `needleFolded` (`foldCase(query)`), preserving both whole-string contextual
+ * case folding and exact original offsets when lowercasing expands characters (e.g. `'İ'`).
  */
 function findCaseInsensitiveIndex(
   lineText: string,
-  needleLower: string,
+  needleFolded: string,
 ): number {
   if (isAsciiOnly(lineText)) {
-    return lineText.toLowerCase().indexOf(needleLower);
+    return lineText.toLowerCase().indexOf(needleFolded);
   }
 
-  let folded = "";
+  const folded = foldCase(lineText);
   const origIndices: number[] = [];
 
   for (let i = 0; i < lineText.length; ) {
@@ -132,22 +142,21 @@ function findCaseInsensitiveIndex(
     }
     const step = cp > 0xffff ? 2 : 1;
     const chunk = step === 2 ? lineText.slice(i, i + 2) : (lineText[i] ?? "");
-    const lower = chunk.toLowerCase();
-    folded += lower;
-    for (let j = 0; j < lower.length; j += 1) {
+    const lowerLen = chunk.toLowerCase().length;
+    for (let j = 0; j < lowerLen; j += 1) {
       origIndices.push(i);
     }
     i += step;
   }
 
   let searchFrom = 0;
-  while (searchFrom <= folded.length - needleLower.length) {
-    const idx = folded.indexOf(needleLower, searchFrom);
+  while (searchFrom <= folded.length - needleFolded.length) {
+    const idx = folded.indexOf(needleFolded, searchFrom);
     if (idx === -1) {
       return -1;
     }
     const startOk = idx === 0 || origIndices[idx] !== origIndices[idx - 1];
-    const endIdx = idx + needleLower.length;
+    const endIdx = idx + needleFolded.length;
     const endOk =
       endIdx === folded.length ||
       origIndices[endIdx] !== origIndices[endIdx - 1];
@@ -197,12 +206,12 @@ export function searchTree(
     matcher = compiled.regex;
   }
 
-  const needle = caseSensitive ? query : query.toLowerCase();
+  const needle = caseSensitive ? query : foldCase(query);
   const matches: SearchMatch[] = [];
   let truncated = false;
 
   for (const relPath of Object.keys(tree).sort()) {
-    if (relPath === ".git" || relPath.startsWith(".git/")) {
+    if (hasGitMetadataSegment(relPath)) {
       continue;
     }
     if (isHiddenPath(relPath)) {

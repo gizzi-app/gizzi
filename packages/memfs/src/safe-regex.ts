@@ -82,6 +82,11 @@ function isWhitespace(ch: string): boolean {
   );
 }
 
+function foldChar(ch: string): string {
+  const lower = ch.toLowerCase();
+  return lower === "ς" ? "σ" : lower;
+}
+
 function makeCharPredicate(
   ch: string,
   caseSensitive: boolean,
@@ -89,8 +94,8 @@ function makeCharPredicate(
   if (caseSensitive) {
     return (c) => c === ch;
   }
-  const lower = ch.toLowerCase();
-  return (c) => c.toLowerCase() === lower;
+  const folded = foldChar(ch);
+  return (c) => foldChar(c) === folded;
 }
 
 function makeRangePredicate(
