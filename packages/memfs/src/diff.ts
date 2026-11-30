@@ -1,38 +1,47 @@
-interface SplitLinesResult {
-  readonly lines: readonly string[];
-  readonly endsWithNewline: boolean;
+interface DiffLine {
+  readonly text: string;
+  readonly hasNewline: boolean;
 }
 
 type DiffOpKind = "equal" | "delete" | "insert";
 
 interface DiffOp {
   readonly kind: DiffOpKind;
-  readonly line: string;
+  readonly text: string;
+  readonly hasNewline: boolean;
 }
 
 const MAX_LCS_CELLS = 2_000_000;
 const CONTEXT_LINES = 3;
 
-function splitForDiff(text: string): SplitLinesResult {
+function splitForDiff(text: string): DiffLine[] {
   if (text.length === 0) {
-    return { lines: [], endsWithNewline: true };
+    return [];
   }
   const endsWithNewline = text.endsWith("\n");
   const body = endsWithNewline ? text.slice(0, -1) : text;
-  return {
-    lines: body.split("\n"),
-    endsWithNewline,
-  };
+  const rawLines = body.split("\n");
+  return rawLines.map((line, index) => ({
+    text: line,
+    hasNewline: index < rawLines.length - 1 || endsWithNewline,
+  }));
+}
+
+function linesEqual(a: DiffLine | undefined, b: DiffLine | undefined): boolean {
+  if (a === undefined || b === undefined) {
+    return false;
+  }
+  return a.text === b.text && a.hasNewline === b.hasNewline;
 }
 
 function diffLines(
-  oldLines: readonly string[],
-  newLines: readonly string[],
+  oldLines: readonly DiffLine[],
+  newLines: readonly DiffLine[],
 ): DiffOp[] {
-  // Trim identical prefix and suffix to keep DP matrix tiny on typical edits
+  // Trim identical prefix and suffix (including EOF newline state) to keep DP tiny
   let prefix = 0;
   const minLen = Math.min(oldLines.length, newLines.length);
-  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
+  while (prefix < minLen && linesEqual(oldLines[prefix], newLines[prefix])) {
     prefix += 1;
   }
 
@@ -41,7 +50,7 @@ function diffLines(
   while (
     oldEnd > prefix &&
     newEnd > prefix &&
-    oldLines[oldEnd - 1] === newLines[newEnd - 1]
+    linesEqual(oldLines[oldEnd - 1], newLines[newEnd - 1])
   ) {
     oldEnd -= 1;
     newEnd -= 1;
@@ -49,7 +58,10 @@ function diffLines(
 
   const ops: DiffOp[] = [];
   for (let i = 0; i < prefix; i += 1) {
-    ops.push({ kind: "equal", line: oldLines[i] ?? "" });
+    const line = oldLines[i];
+    if (line !== undefined) {
+      ops.push({ kind: "equal", text: line.text, hasNewline: line.hasNewline });
+    }
   }
 
   const midOld = oldLines.slice(prefix, oldEnd);
@@ -59,29 +71,45 @@ function diffLines(
 
   if (m === 0) {
     for (const line of midNew) {
-      ops.push({ kind: "insert", line });
+      ops.push({
+        kind: "insert",
+        text: line.text,
+        hasNewline: line.hasNewline,
+      });
     }
   } else if (n === 0) {
     for (const line of midOld) {
-      ops.push({ kind: "delete", line });
+      ops.push({
+        kind: "delete",
+        text: line.text,
+        hasNewline: line.hasNewline,
+      });
     }
   } else if (m * n > MAX_LCS_CELLS) {
     // Bounded fallback for very large files to protect Worker isolate memory/CPU
     for (const line of midOld) {
-      ops.push({ kind: "delete", line });
+      ops.push({
+        kind: "delete",
+        text: line.text,
+        hasNewline: line.hasNewline,
+      });
     }
     for (const line of midNew) {
-      ops.push({ kind: "insert", line });
+      ops.push({
+        kind: "insert",
+        text: line.text,
+        hasNewline: line.hasNewline,
+      });
     }
   } else {
     const stride = n + 1;
     const dp = new Uint32Array((m + 1) * stride);
     for (let i = m - 1; i >= 0; i -= 1) {
-      const a = midOld[i] ?? "";
+      const a = midOld[i];
       const rowOffset = i * stride;
       const nextRowOffset = (i + 1) * stride;
       for (let j = n - 1; j >= 0; j -= 1) {
-        if (a === midNew[j]) {
+        if (linesEqual(a, midNew[j])) {
           dp[rowOffset + j] = (dp[nextRowOffset + j + 1] ?? 0) + 1;
         } else {
           const down = dp[nextRowOffset + j] ?? 0;
@@ -94,34 +122,71 @@ function diffLines(
     let i = 0;
     let j = 0;
     while (i < m && j < n) {
-      const oldLine = midOld[i] ?? "";
-      const newLine = midNew[j] ?? "";
-      if (oldLine === newLine) {
-        ops.push({ kind: "equal", line: oldLine });
+      const oldLine = midOld[i];
+      const newLine = midNew[j];
+      if (
+        oldLine !== undefined &&
+        newLine !== undefined &&
+        linesEqual(oldLine, newLine)
+      ) {
+        ops.push({
+          kind: "equal",
+          text: oldLine.text,
+          hasNewline: oldLine.hasNewline,
+        });
         i += 1;
         j += 1;
       } else if (
         (dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + (j + 1)] ?? 0)
       ) {
-        ops.push({ kind: "delete", line: oldLine });
+        if (oldLine !== undefined) {
+          ops.push({
+            kind: "delete",
+            text: oldLine.text,
+            hasNewline: oldLine.hasNewline,
+          });
+        }
         i += 1;
       } else {
-        ops.push({ kind: "insert", line: newLine });
+        if (newLine !== undefined) {
+          ops.push({
+            kind: "insert",
+            text: newLine.text,
+            hasNewline: newLine.hasNewline,
+          });
+        }
         j += 1;
       }
     }
     while (i < m) {
-      ops.push({ kind: "delete", line: midOld[i] ?? "" });
+      const oldLine = midOld[i];
+      if (oldLine !== undefined) {
+        ops.push({
+          kind: "delete",
+          text: oldLine.text,
+          hasNewline: oldLine.hasNewline,
+        });
+      }
       i += 1;
     }
     while (j < n) {
-      ops.push({ kind: "insert", line: midNew[j] ?? "" });
+      const newLine = midNew[j];
+      if (newLine !== undefined) {
+        ops.push({
+          kind: "insert",
+          text: newLine.text,
+          hasNewline: newLine.hasNewline,
+        });
+      }
       j += 1;
     }
   }
 
   for (let i = oldEnd; i < oldLines.length; i += 1) {
-    ops.push({ kind: "equal", line: oldLines[i] ?? "" });
+    const line = oldLines[i];
+    if (line !== undefined) {
+      ops.push({ kind: "equal", text: line.text, hasNewline: line.hasNewline });
+    }
   }
 
   return ops;
@@ -136,6 +201,7 @@ function formatRange(start: number, count: number): string {
 
 /**
  * Generate a standard unified diff for a single file without invoking external `git`/`diff`.
+ * Preserves EOF newline additions, removals, and non-LF context markers accurately.
  * Returns `""` when `oldText === newText`.
  */
 export function generateUnifiedDiff(
@@ -150,16 +216,10 @@ export function generateUnifiedDiff(
   const oldLabel = oldText === null ? "/dev/null" : `a/${path}`;
   const newLabel = newText === null ? "/dev/null" : `b/${path}`;
 
-  const oldSplit =
-    oldText === null
-      ? { lines: [], endsWithNewline: true }
-      : splitForDiff(oldText);
-  const newSplit =
-    newText === null
-      ? { lines: [], endsWithNewline: true }
-      : splitForDiff(newText);
+  const oldLines = oldText === null ? [] : splitForDiff(oldText);
+  const newLines = newText === null ? [] : splitForDiff(newText);
 
-  const ops = diffLines(oldSplit.lines, newSplit.lines);
+  const ops = diffLines(oldLines, newLines);
 
   // Track 1-based line numbers for each op so we can form minimal hunks
   const indexed = ops.map((op) => ({ ...op, oldLineNo: 0, newLineNo: 0 }));
@@ -186,37 +246,8 @@ export function generateUnifiedDiff(
   }
 
   const header = [`--- ${oldLabel}`, `+++ ${newLabel}`];
-
-  // Handle pure trailing-newline-only change or empty file add/delete
   const firstChanged = changedIndices[0];
   if (firstChanged === undefined) {
-    if (
-      oldText !== null &&
-      newText !== null &&
-      oldSplit.endsWithNewline !== newSplit.endsWithNewline &&
-      oldSplit.lines.length > 0
-    ) {
-      const lastIdx = oldSplit.lines.length - 1;
-      const startIdx = Math.max(0, lastIdx - CONTEXT_LINES + 1);
-      const count = oldSplit.lines.length - startIdx;
-      const out = [
-        ...header,
-        `@@ -${formatRange(startIdx + 1, count)} +${formatRange(startIdx + 1, count)} @@`,
-      ];
-      for (let i = startIdx; i < lastIdx; i += 1) {
-        out.push(` ${oldSplit.lines[i] ?? ""}`);
-      }
-      const lastLine = oldSplit.lines[lastIdx] ?? "";
-      out.push(`-${lastLine}`);
-      if (!oldSplit.endsWithNewline) {
-        out.push("\\ No newline at end of file");
-      }
-      out.push(`+${newSplit.lines[lastIdx] ?? ""}`);
-      if (!newSplit.endsWithNewline) {
-        out.push("\\ No newline at end of file");
-      }
-      return out.join("\n");
-    }
     return header.join("\n");
   }
 
@@ -269,24 +300,11 @@ export function generateUnifiedDiff(
     );
 
     for (const item of slice) {
-      if (item.kind === "equal") {
-        out.push(` ${item.line}`);
-      } else if (item.kind === "delete") {
-        out.push(`-${item.line}`);
-        if (
-          !oldSplit.endsWithNewline &&
-          item.oldLineNo === oldSplit.lines.length
-        ) {
-          out.push("\\ No newline at end of file");
-        }
-      } else {
-        out.push(`+${item.line}`);
-        if (
-          !newSplit.endsWithNewline &&
-          item.newLineNo === newSplit.lines.length
-        ) {
-          out.push("\\ No newline at end of file");
-        }
+      const prefix =
+        item.kind === "equal" ? " " : item.kind === "delete" ? "-" : "+";
+      out.push(`${prefix}${item.text}`);
+      if (!item.hasNewline) {
+        out.push("\\ No newline at end of file");
       }
     }
   }

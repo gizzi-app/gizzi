@@ -8,10 +8,12 @@ import {
 } from "./config.ts";
 import { validateMemoryFrontmatter } from "./frontmatter.ts";
 import {
+  encodeMarkdownLinkPath,
   iterMarkdownLinkTargets,
   iterMemoryFiles,
   listAllMemoryDirs,
   listDirectMemorySubdirs,
+  safeDecodeUriPath,
 } from "./index-sync.ts";
 import {
   baseName,
@@ -21,6 +23,7 @@ import {
   MEMORY_INDEX_FILENAME,
   parentDir,
   pathDepth,
+  splitPath,
   utf8ByteLength,
 } from "./paths.ts";
 import type { DoctorOptions, DoctorReport, MemoryTree } from "./types.ts";
@@ -40,15 +43,22 @@ function targetExistsInTree(
     return false;
   }
 
-  // Per MemFS v2, links in MEMORY.md resolve root-relative first, then directory-relative
-  if (Object.hasOwn(tree, cleaned) || dirsSet.has(cleaned)) {
-    return true;
+  const candidates = [cleaned];
+  const decoded = safeDecodeUriPath(cleaned);
+  if (decoded !== cleaned) {
+    candidates.push(decoded);
   }
 
-  if (dirPath !== "") {
-    const dirRelative = `${dirPath}/${cleaned}`;
-    if (Object.hasOwn(tree, dirRelative) || dirsSet.has(dirRelative)) {
+  // Per MemFS v2, links in MEMORY.md resolve root-relative first, then directory-relative
+  for (const candidate of candidates) {
+    if (Object.hasOwn(tree, candidate) || dirsSet.has(candidate)) {
       return true;
+    }
+    if (dirPath !== "") {
+      const dirRelative = `${dirPath}/${candidate}`;
+      if (Object.hasOwn(tree, dirRelative) || dirsSet.has(dirRelative)) {
+        return true;
+      }
     }
   }
 
@@ -56,8 +66,8 @@ function targetExistsInTree(
 }
 
 /**
- * Audit a MemFS v2 virtual tree for schema validity, core/file char budgets, maxDepth,
- * exact 2-field frontmatter, readOnlyFiles/config-change gates, broken links, and defrag pressure.
+ * Audit a MemFS v2 virtual tree for schema validity, path collisions, core/file char budgets,
+ * maxDepth, exact 2-field frontmatter, readOnlyFiles/config-change gates, broken links, and defrag pressure.
  */
 export function runDoctor(
   tree: MemoryTree,
@@ -68,12 +78,23 @@ export function runDoctor(
   const warnings: string[] = [];
   const info: string[] = [];
 
-  // 0. Validate every key in tree is a safe repo-relative POSIX path
-  for (const relPath of Object.keys(tree).sort()) {
+  // 0. Validate every key in tree is a safe repo-relative POSIX path and check file/dir collisions
+  const sortedKeys = Object.keys(tree).sort();
+  for (const relPath of sortedKeys) {
     if (!isValidRelPath(relPath)) {
       errors.push(
         `${JSON.stringify(relPath)}: invalid repository-relative path.`,
       );
+      continue;
+    }
+    const parts = splitPath(relPath);
+    for (let i = 1; i < parts.length; i += 1) {
+      const ancestor = parts.slice(0, i).join("/");
+      if (Object.hasOwn(tree, ancestor)) {
+        errors.push(
+          `${relPath}: path collides with file '${ancestor}' (a path cannot be both a file and a directory).`,
+        );
+      }
     }
   }
 
@@ -165,7 +186,7 @@ export function runDoctor(
   const memoryDirs = listAllMemoryDirs(tree);
   const allDirsSet = new Set<string>(memoryDirs);
   // Also allow links to skills/ or other existing directories in the tree
-  for (const relPath of Object.keys(tree)) {
+  for (const relPath of sortedKeys) {
     const parts = relPath.split("/");
     for (let i = 1; i < parts.length; i += 1) {
       allDirsSet.add(parts.slice(0, i).join("/"));
@@ -186,7 +207,7 @@ export function runDoctor(
       continue;
     }
 
-    const idxText = tree[idxPath];
+    const idxText = Object.hasOwn(tree, idxPath) ? tree[idxPath] : undefined;
     if (idxText === undefined) {
       continue;
     }
@@ -209,14 +230,12 @@ export function runDoctor(
     const childMdFiles =
       dirPath === ""
         ? []
-        : Object.keys(tree)
-            .filter(
-              (relPath) =>
-                isMemoryFilePath(relPath) &&
-                parentDir(relPath) === dirPath &&
-                baseName(relPath) !== MEMORY_INDEX_FILENAME,
-            )
-            .sort();
+        : sortedKeys.filter(
+            (relPath) =>
+              isMemoryFilePath(relPath) &&
+              parentDir(relPath) === dirPath &&
+              baseName(relPath) !== MEMORY_INDEX_FILENAME,
+          );
 
     const deferredEntryCount = childSubdirs.length + childMdFiles.length;
     if (dirPath !== "" && deferredEntryCount > DEFAULT_MAX_DIR_ENTRIES) {
@@ -227,14 +246,26 @@ export function runDoctor(
 
     for (const sub of childSubdirs) {
       const subName = baseName(sub);
-      if (!idxText.includes(`${subName}/`) && !idxText.includes(sub)) {
+      const encodedSub = encodeMarkdownLinkPath(sub);
+      if (
+        !idxText.includes(`${subName}/`) &&
+        !idxText.includes(sub) &&
+        !idxText.includes(encodedSub)
+      ) {
         warnings.push(`${sub}/: not linked in ${dirLabel}/MEMORY.md.`);
       }
     }
 
     for (const filePath of childMdFiles) {
       const fileName = baseName(filePath);
-      if (!idxText.includes(fileName) && !idxText.includes(filePath)) {
+      const encodedFilePath = encodeMarkdownLinkPath(filePath);
+      const encodedFileName = encodeMarkdownLinkPath(fileName);
+      if (
+        !idxText.includes(fileName) &&
+        !idxText.includes(filePath) &&
+        !idxText.includes(encodedFilePath) &&
+        !idxText.includes(encodedFileName)
+      ) {
         warnings.push(`${filePath}: not linked in ${dirLabel}/MEMORY.md.`);
       }
     }

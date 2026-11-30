@@ -27,9 +27,10 @@ export {
   parseFrontmatter,
   validateMemoryFrontmatter,
 } from "./frontmatter.ts";
-export { globToRegExp, matchGlob } from "./glob.ts";
+export { globToRegExp, MAX_GLOB_LENGTH, matchGlob } from "./glob.ts";
 export {
   buildIndexBlock,
+  encodeMarkdownLinkPath,
   formatMarkdownLinkTarget,
   INDEX_END,
   INDEX_START,
@@ -39,12 +40,15 @@ export {
   listDirectMemorySubdirs,
   listTopLevelDeferredDirs,
   type MemoryFilePartition,
+  rebaseMarkdownLinks,
   type SyncIndexesResult,
+  safeDecodeUriPath,
   syncMemoryIndexes,
   upsertIndexBlock,
 } from "./index-sync.ts";
 export {
   baseName,
+  cloneTree,
   EXEMPT_TOP_DIRS,
   IGNORED_DIRS,
   isForbiddenWritePath,
@@ -64,6 +68,14 @@ export {
 } from "./paths.ts";
 export { renderBootPrompt } from "./prompt.ts";
 export { listTree, searchTree } from "./query.ts";
+export {
+  type CompiledLinearRegex,
+  type CompileRegexResult,
+  compileLinearRegex,
+  MAX_NFA_STATES,
+  MAX_REGEX_LENGTH,
+  MAX_REPEAT_COUNT,
+} from "./safe-regex.ts";
 export { buildInitScaffold } from "./scaffold.ts";
 export type {
   CommitPlanInput,

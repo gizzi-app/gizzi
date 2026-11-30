@@ -8,6 +8,7 @@ import {
   pathDepth,
   utf8ByteLength,
 } from "./paths.ts";
+import { type CompiledLinearRegex, compileLinearRegex } from "./safe-regex.ts";
 import type {
   ListEntry,
   ListOptions,
@@ -19,7 +20,6 @@ import type {
 } from "./types.ts";
 
 const DEFAULT_MAX_SEARCH_MATCHES = 100;
-const MAX_REGEX_LENGTH = 256;
 
 function classifyEntry(relPath: string): TreeEntryKind {
   if (relPath === MEMFS_CONFIG_PATH) {
@@ -101,7 +101,8 @@ export function listTree(
 }
 
 /**
- * Search across memory files (and optionally `skills/**`) using literal substring or regex matching.
+ * Search across memory files (and optionally `skills/**`) using literal substring
+ * or guaranteed linear-time Thompson NFA regular expression matching.
  */
 export function searchTree(
   tree: MemoryTree,
@@ -123,25 +124,17 @@ export function searchTree(
   const caseSensitive = options.caseSensitive === true;
   const includeSkills = options.includeSkills !== false;
 
-  let matcher: RegExp | null = null;
+  let matcher: CompiledLinearRegex | null = null;
   if (options.regex) {
-    if (query.length > MAX_REGEX_LENGTH) {
+    const compiled = compileLinearRegex(query, caseSensitive);
+    if (compiled.error !== null || compiled.regex === null) {
       return {
         matches: [],
         truncated: false,
-        error: `Regex pattern exceeds maximum length (${MAX_REGEX_LENGTH}).`,
+        error: compiled.error ?? "Invalid regular expression.",
       };
     }
-    try {
-      matcher = new RegExp(query, caseSensitive ? "g" : "gi");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        matches: [],
-        truncated: false,
-        error: `Invalid regular expression: ${msg}`,
-      };
-    }
+    matcher = compiled.regex;
   }
 
   const needle = caseSensitive ? query : query.toLowerCase();
@@ -168,10 +161,9 @@ export function searchTree(
       let col = -1;
 
       if (matcher !== null) {
-        matcher.lastIndex = 0;
-        const m = matcher.exec(lineText);
-        if (m !== null) {
-          col = m.index + 1;
+        const idx = matcher.findFirstMatch(lineText);
+        if (idx !== -1) {
+          col = idx + 1;
         }
       } else {
         const haystack = caseSensitive ? lineText : lineText.toLowerCase();

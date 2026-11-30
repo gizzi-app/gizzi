@@ -2,7 +2,7 @@ import { loadConfig } from "./config.ts";
 import { generateUnifiedDiff } from "./diff.ts";
 import { runDoctor } from "./doctor.ts";
 import { syncMemoryIndexes } from "./index-sync.ts";
-import { isForbiddenWritePath, normalizeRelPath } from "./paths.ts";
+import { cloneTree, isForbiddenWritePath, normalizeRelPath } from "./paths.ts";
 import type {
   CommitPlanInput,
   CommitPlanResult,
@@ -70,8 +70,8 @@ export function planCommit(
     deleteSet.add(normalized);
   }
 
-  // Apply explicit writes and deletions onto a fresh copy
-  const staged: Record<string, string> = { ...baseTree };
+  // Apply explicit writes and deletions onto a fresh null-prototype copy
+  const staged = cloneTree(baseTree);
   for (const [path, content] of writeMap.entries()) {
     staged[path] = content;
   }

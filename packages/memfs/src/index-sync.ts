@@ -2,6 +2,7 @@ import { isReadOnlyPath } from "./config.ts";
 import { extractFileDescription } from "./frontmatter.ts";
 import {
   baseName,
+  cloneTree,
   isIgnoredMemoryPath,
   isMemoryFilePath,
   MEMORY_INDEX_FILENAME,
@@ -104,19 +105,43 @@ export function listTopLevelDeferredDirs(tree: MemoryTree): string[] {
   );
 }
 
-export function formatMarkdownLinkTarget(target: string): string {
-  if (/[()\s]/.test(target)) {
-    return `<${target}>`;
-  }
-  return target;
+/**
+ * Percent-encode reserved Markdown link delimiter characters (`%`, `#`, `<`, `>`)
+ * so filenames containing literal `#` or `%` do not truncate at fragment delimiters.
+ */
+export function encodeMarkdownLinkPath(target: string): string {
+  return target
+    .replace(/%/g, "%25")
+    .replace(/#/g, "%23")
+    .replace(/</g, "%3C")
+    .replace(/>/g, "%3E");
 }
 
-/**
- * Extract Markdown link destinations from `mdText`, supporting `<...>` angle-bracketed
- * targets and balanced parentheses (matching canonical `memfs.py`).
- */
-export function iterMarkdownLinkTargets(mdText: string): string[] {
-  const targets: string[] = [];
+export function safeDecodeUriPath(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function formatMarkdownLinkTarget(target: string): string {
+  const encoded = encodeMarkdownLinkPath(target);
+  if (/[()\s]/.test(encoded)) {
+    return `<${encoded}>`;
+  }
+  return encoded;
+}
+
+interface ParsedMarkdownLinkSpan {
+  readonly destStart: number;
+  readonly destEnd: number;
+  readonly rawDestination: string;
+  readonly angleBracketed: boolean;
+}
+
+function scanMarkdownLinks(mdText: string): ParsedMarkdownLinkSpan[] {
+  const spans: ParsedMarkdownLinkSpan[] = [];
   const n = mdText.length;
   let i = 0;
 
@@ -132,10 +157,12 @@ export function iterMarkdownLinkTargets(mdText: string): string[] {
     if (j < n && mdText[j] === "<") {
       const end = mdText.indexOf(">)", j + 1);
       if (end !== -1 && !mdText.slice(j + 1, end).includes("\n")) {
-        const raw = (mdText.slice(j + 1, end).split("#", 1)[0] ?? "").trim();
-        if (raw.length > 0) {
-          targets.push(raw);
-        }
+        spans.push({
+          destStart: j,
+          destEnd: end + 1,
+          rawDestination: mdText.slice(j + 1, end).trim(),
+          angleBracketed: true,
+        });
         i = end + 2;
         continue;
       }
@@ -164,20 +191,131 @@ export function iterMarkdownLinkTargets(mdText: string): string[] {
     }
 
     if (k < n && mdText[k] === ")") {
-      const raw = (mdText.slice(j, k).split("#", 1)[0] ?? "")
+      const rawDestination = mdText
+        .slice(j, k)
         .trim()
         .replace(/\\\(/g, "(")
         .replace(/\\\)/g, ")");
-      if (raw.length > 0) {
-        targets.push(raw);
-      }
+      spans.push({
+        destStart: j,
+        destEnd: k,
+        rawDestination,
+        angleBracketed: false,
+      });
       i = k + 1;
     } else {
       i = idx + 2;
     }
   }
 
+  return spans;
+}
+
+/**
+ * Extract Markdown link destinations (path portion before `#fragment`) from `mdText`,
+ * supporting `<...>` angle-bracketed targets and balanced parentheses.
+ */
+export function iterMarkdownLinkTargets(mdText: string): string[] {
+  const targets: string[] = [];
+  for (const span of scanMarkdownLinks(mdText)) {
+    const pathPart = (span.rawDestination.split("#", 1)[0] ?? "").trim();
+    if (pathPart.length > 0) {
+      targets.push(pathPart);
+    }
+  }
   return targets;
+}
+
+function buildAllTreeDirsSet(tree: MemoryTree): Set<string> {
+  const dirs = new Set<string>();
+  for (const relPath of Object.keys(tree)) {
+    const parts = splitPath(relPath);
+    for (let i = 1; i < parts.length; i += 1) {
+      dirs.add(parts.slice(0, i).join("/"));
+    }
+  }
+  return dirs;
+}
+
+function pathExistsAtRoot(
+  tree: MemoryTree,
+  allDirs: ReadonlySet<string>,
+  rawPath: string,
+): boolean {
+  const cleaned = rawPath.replace(/^\.\//, "").replace(/\/+$/, "");
+  if (cleaned.length === 0) {
+    return false;
+  }
+  if (Object.hasOwn(tree, cleaned) || allDirs.has(cleaned)) {
+    return true;
+  }
+  const decoded = safeDecodeUriPath(cleaned);
+  return Object.hasOwn(tree, decoded) || allDirs.has(decoded);
+}
+
+/**
+ * Rebase directory-relative Markdown links found in a copied summary paragraph
+ * (from `sourceDir`) into repository-relative destinations so parent `MEMORY.md`
+ * files do not inherit broken relative links.
+ */
+export function rebaseMarkdownLinks(
+  text: string,
+  sourceDir: string,
+  tree: MemoryTree,
+): string {
+  if (sourceDir === "" || !text.includes("](")) {
+    return text;
+  }
+
+  const spans = scanMarkdownLinks(text);
+  if (spans.length === 0) {
+    return text;
+  }
+
+  const allDirs = buildAllTreeDirsSet(tree);
+  let cursor = 0;
+  let result = "";
+
+  for (const span of spans) {
+    result += text.slice(cursor, span.destStart);
+    const rawDest = span.rawDestination;
+
+    if (
+      rawDest.startsWith("http://") ||
+      rawDest.startsWith("https://") ||
+      rawDest.startsWith("mailto:") ||
+      rawDest.startsWith("#")
+    ) {
+      result += text.slice(span.destStart, span.destEnd);
+      cursor = span.destEnd;
+      continue;
+    }
+
+    const hashIdx = rawDest.indexOf("#");
+    const pathPart = (
+      hashIdx === -1 ? rawDest : rawDest.slice(0, hashIdx)
+    ).trim();
+    const fragment = hashIdx === -1 ? "" : rawDest.slice(hashIdx);
+    const cleaned = pathPart.replace(/^\.\//, "");
+
+    if (
+      cleaned.length > 0 &&
+      !pathExistsAtRoot(tree, allDirs, cleaned) &&
+      pathExistsAtRoot(tree, allDirs, `${sourceDir}/${cleaned}`)
+    ) {
+      const rebasedPath = `${sourceDir}/${cleaned}`;
+      const rebasedFull = `${rebasedPath}${fragment}`;
+      const needsAngle = span.angleBracketed || /[()\s]/.test(rebasedFull);
+      result += needsAngle ? `<${rebasedFull}>` : rebasedFull;
+    } else {
+      result += text.slice(span.destStart, span.destEnd);
+    }
+
+    cursor = span.destEnd;
+  }
+
+  result += text.slice(cursor);
+  return result;
 }
 
 /**
@@ -193,11 +331,14 @@ export function buildIndexBlock(tree: MemoryTree, dirPath: string): string {
     if (subdirs.length > 0) {
       for (const sub of subdirs) {
         const idxPath = `${sub}/${MEMORY_INDEX_FILENAME}`;
-        const idxContent = tree[idxPath];
-        const desc =
+        const idxContent = Object.hasOwn(tree, idxPath)
+          ? tree[idxPath]
+          : undefined;
+        const rawDesc =
           idxContent !== undefined
             ? extractFileDescription(idxPath, idxContent)
             : "(missing MEMORY.md)";
+        const desc = rebaseMarkdownLinks(rawDesc, sub, tree);
         const target = formatMarkdownLinkTarget(idxPath);
         lines.push(`- [\`${sub}/\`](${target}) — ${desc}`);
       }
@@ -215,18 +356,22 @@ export function buildIndexBlock(tree: MemoryTree, dirPath: string): string {
       .sort(compareAscii);
 
     for (const filePath of mdFiles) {
-      const desc = extractFileDescription(filePath, tree[filePath] ?? "");
+      const rawDesc = extractFileDescription(filePath, tree[filePath] ?? "");
+      const desc = rebaseMarkdownLinks(rawDesc, dirPath, tree);
       const target = formatMarkdownLinkTarget(filePath);
       lines.push(`- [\`${stemName(filePath)}\`](${target}) — ${desc}`);
     }
 
     for (const sub of subdirs) {
       const idxPath = `${sub}/${MEMORY_INDEX_FILENAME}`;
-      const idxContent = tree[idxPath];
-      const desc =
+      const idxContent = Object.hasOwn(tree, idxPath)
+        ? tree[idxPath]
+        : undefined;
+      const rawDesc =
         idxContent !== undefined
           ? extractFileDescription(idxPath, idxContent)
           : "(missing MEMORY.md)";
+      const desc = rebaseMarkdownLinks(rawDesc, sub, tree);
       const target = formatMarkdownLinkTarget(idxPath);
       lines.push(`- [\`${baseName(sub)}/\`](${target}) — ${desc}`);
     }
@@ -276,7 +421,7 @@ export function syncMemoryIndexes(
   tree: MemoryTree,
   skipReadOnlyConfig?: MemfsConfig,
 ): SyncIndexesResult {
-  const mutable: Record<string, string> = { ...tree };
+  const mutable = cloneTree(tree);
   const updatedPaths: string[] = [];
 
   const dirDepth = (dir: string): number =>

@@ -1,5 +1,5 @@
 const REGEX_META_RE = /[.+^${}()|[\]\\]/g;
-const MAX_GLOB_LENGTH = 512;
+export const MAX_GLOB_LENGTH = 512;
 
 // Collapse redundant consecutive wildcards (`***` -> `**`, repeated `**/`)
 // without altering Letta glob semantics, preventing pathological regex backtracking.

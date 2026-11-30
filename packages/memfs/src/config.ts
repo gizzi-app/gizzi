@@ -1,4 +1,4 @@
-import { matchGlob } from "./glob.ts";
+import { MAX_GLOB_LENGTH, matchGlob } from "./glob.ts";
 import { MEMFS_CONFIG_PATH } from "./paths.ts";
 import type { FileCharacterLimit, MemfsConfig, MemoryTree } from "./types.ts";
 
@@ -40,17 +40,21 @@ function isPositiveInt(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
+function isUsableGlobPattern(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value.length <= MAX_GLOB_LENGTH
+  );
+}
+
 export function normalizeFileCharacterLimits(
   raw: unknown,
 ): FileCharacterLimit[] {
   if (Array.isArray(raw)) {
     const out: FileCharacterLimit[] = [];
     for (const item of raw) {
-      if (
-        !isPlainRecord(item) ||
-        typeof item.pattern !== "string" ||
-        item.pattern.length === 0
-      ) {
+      if (!isPlainRecord(item) || !isUsableGlobPattern(item.pattern)) {
         continue;
       }
       const maxChars = item.maxCharacters;
@@ -67,7 +71,7 @@ export function normalizeFileCharacterLimits(
   if (isPlainRecord(raw)) {
     const out: FileCharacterLimit[] = [];
     for (const [pattern, limit] of Object.entries(raw)) {
-      if (pattern.length === 0) {
+      if (!isUsableGlobPattern(pattern)) {
         continue;
       }
       if (limit === null) {
@@ -178,6 +182,10 @@ export function validateConfigSchema(rawText: string): string[] {
           errors.push(
             `${MEMFS_CONFIG_PATH}: fileCharacterLimits[${i}].pattern must be a non-empty string`,
           );
+        } else if (entry.pattern.length > MAX_GLOB_LENGTH) {
+          errors.push(
+            `${MEMFS_CONFIG_PATH}: fileCharacterLimits[${i}].pattern exceeds maximum glob length (${MAX_GLOB_LENGTH})`,
+          );
         }
         if (
           entry.maxCharacters !== null &&
@@ -202,6 +210,10 @@ export function validateConfigSchema(rawText: string): string[] {
         if (typeof pat !== "string" || pat.trim().length === 0) {
           errors.push(
             `${MEMFS_CONFIG_PATH}: readOnlyFiles[${i}] must be a non-empty string`,
+          );
+        } else if (pat.length > MAX_GLOB_LENGTH) {
+          errors.push(
+            `${MEMFS_CONFIG_PATH}: readOnlyFiles[${i}] exceeds maximum glob length (${MAX_GLOB_LENGTH})`,
           );
         }
       }
@@ -237,10 +249,7 @@ export function loadConfig(tree: MemoryTree): {
 
   const base = defaultConfig();
   const readOnlyFiles = Array.isArray(parsed.readOnlyFiles)
-    ? parsed.readOnlyFiles.filter(
-        (item): item is string =>
-          typeof item === "string" && item.trim().length > 0,
-      )
+    ? parsed.readOnlyFiles.filter(isUsableGlobPattern)
     : [];
 
   const config: MemfsConfig = {
@@ -272,6 +281,9 @@ export function effectiveFileCharLimit(
   config: MemfsConfig,
 ): number | null {
   for (const override of config.fileCharacterLimits) {
+    if (override.pattern.length > MAX_GLOB_LENGTH) {
+      continue;
+    }
     if (matchGlob(relPath, override.pattern)) {
       return override.maxCharacters;
     }
@@ -280,5 +292,8 @@ export function effectiveFileCharLimit(
 }
 
 export function isReadOnlyPath(relPath: string, config: MemfsConfig): boolean {
-  return config.readOnlyFiles.some((pattern) => matchGlob(relPath, pattern));
+  return config.readOnlyFiles.some(
+    (pattern) =>
+      pattern.length <= MAX_GLOB_LENGTH && matchGlob(relPath, pattern),
+  );
 }

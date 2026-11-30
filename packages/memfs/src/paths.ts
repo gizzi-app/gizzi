@@ -122,3 +122,18 @@ export function isForbiddenWritePath(relPath: string): boolean {
 export function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }
+
+/**
+ * Create a mutable null-prototype copy of a MemoryTree so filenames like
+ * `__proto__` are stored as regular own data properties instead of invoking
+ * `Object.prototype.__proto__`.
+ */
+export function cloneTree(
+  tree: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const copy = Object.create(null) as Record<string, string>;
+  for (const [key, value] of Object.entries(tree)) {
+    copy[key] = value;
+  }
+  return copy;
+}
