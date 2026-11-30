@@ -51,7 +51,7 @@ pre-commit run cve-lite --all-files --hook-stage pre-push
 
 ## CI & supply-chain controls
 
-- **7-day dependency cooldown:** Enforced in Bun (`[install] minimumReleaseAge = 604800` in `bunfig.toml`) and Dependabot (`cooldown: default-days: 7` in `.github/dependabot.yml` across `bun`, `github-actions`, and `pre-commit`, with auto-merge disabled).
+- **7-day dependency cooldown & grouped PRs:** Enforced in Bun (`[install] minimumReleaseAge = 604800` in `bunfig.toml`) and Dependabot (`cooldown: default-days: 7`, grouped `minor`/`patch` version updates per ecosystem with ungrouped major bumps, and auto-merge disabled in `.github/dependabot.yml` across `bun`, `github-actions`, and `pre-commit`).
 - **Quality CI (`.github/workflows/quality.yml`):** Runs locked Bun install, Biome lint/format check, Moon `typecheck`, `test`, and `build`.
 - **Gitleaks CI (`.github/workflows/gitleaks.yml`):** Scans full repository history using the SHA-256-verified open-source Gitleaks CLI binary (`v8.30.1`).
 - **OSV-Scanner CI (`.github/workflows/osv-scanner.yml`):** Runs a weekly/default-branch inventory scan uploaded as SARIF to GitHub Code Scanning plus a blocking PR differential scan (`fail-on-vuln: true`).
