@@ -114,6 +114,7 @@ describe("Codex PR #6 review regressions", () => {
     const diffGain = generateUnifiedDiff("file.md", "a\nb", "A\nb\n");
     expect(diffGain).toBe(
       `${[
+        "diff --git a/file.md b/file.md",
         "--- a/file.md",
         "+++ b/file.md",
         "@@ -1,2 +1,2 @@",
@@ -129,6 +130,7 @@ describe("Codex PR #6 review regressions", () => {
     const diffLose = generateUnifiedDiff("file.md", "a\nb\n", "A\nb");
     expect(diffLose).toBe(
       `${[
+        "diff --git a/file.md b/file.md",
         "--- a/file.md",
         "+++ b/file.md",
         "@@ -1,2 +1,2 @@",
@@ -144,6 +146,7 @@ describe("Codex PR #6 review regressions", () => {
     const diffBothNoNl = generateUnifiedDiff("file.md", "a\nb", "A\nb");
     expect(diffBothNoNl).toBe(
       `${[
+        "diff --git a/file.md b/file.md",
         "--- a/file.md",
         "+++ b/file.md",
         "@@ -1,2 +1,2 @@",
@@ -669,11 +672,8 @@ describe("Codex PR #6 review regressions", () => {
     const single = generateUnifiedDiff("test.txt", null, "hello\n");
     expect(single.endsWith("\n")).toBe(true);
     expect(single).toBe(
-      "--- /dev/null\n+++ b/test.txt\n@@ -0,0 +1 @@\n+hello\n",
+      "diff --git a/test.txt b/test.txt\nnew file mode 100644\n--- /dev/null\n+++ b/test.txt\n@@ -0,0 +1 @@\n+hello\n",
     );
-
-    const emptyCreation = generateUnifiedDiff("empty.txt", null, "");
-    expect(emptyCreation).toBe("--- /dev/null\n+++ b/empty.txt\n");
 
     const base = buildInitScaffold();
     const plan = planCommit(base, {
@@ -686,6 +686,40 @@ describe("Codex PR #6 review regressions", () => {
     });
     expect(plan.ok).toBe(true);
     expect(plan.unifiedDiff.endsWith("\n")).toBe(true);
-    expect(plan.unifiedDiff).not.toContain("\n\n--- ");
+    expect(plan.unifiedDiff).not.toContain("\n\ndiff --git ");
+  });
+
+  it("19. emits Git-compatible mode headers for empty-file creation, empty-file deletion, and spaced paths", () => {
+    expect(generateUnifiedDiff("empty.txt", null, "")).toBe(
+      "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\n",
+    );
+    expect(generateUnifiedDiff("empty.txt", "", null)).toBe(
+      "diff --git a/empty.txt b/empty.txt\ndeleted file mode 100644\n",
+    );
+    expect(generateUnifiedDiff("skills/my file.txt", null, "")).toBe(
+      'diff --git "a/skills/my file.txt" "b/skills/my file.txt"\nnew file mode 100644\n',
+    );
+
+    const base = {
+      ...buildInitScaffold(),
+      "skills/old-empty.txt": "",
+    };
+    const plan = planCommit(base, {
+      writes: [
+        { path: "skills/new-empty.txt", content: "" },
+        {
+          path: "projects/note.md",
+          content: "---\nname: note\ndescription: Note.\n---\n\nBody.\n",
+        },
+      ],
+      deletions: ["skills/old-empty.txt"],
+    });
+    expect(plan.ok).toBe(true);
+    expect(plan.unifiedDiff).toContain(
+      "diff --git a/skills/new-empty.txt b/skills/new-empty.txt\nnew file mode 100644\n",
+    );
+    expect(plan.unifiedDiff).toContain(
+      "diff --git a/skills/old-empty.txt b/skills/old-empty.txt\ndeleted file mode 100644\n",
+    );
   });
 });

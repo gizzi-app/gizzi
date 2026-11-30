@@ -199,9 +199,18 @@ function formatRange(start: number, count: number): string {
   return `${start},${count}`;
 }
 
+function formatDiffPath(prefix: "a" | "b", relPath: string): string {
+  const full = `${prefix}/${relPath}`;
+  if (!/[\s"\\]/.test(full)) {
+    return full;
+  }
+  const escaped = full.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
 /**
- * Generate a standard unified diff for a single file without invoking external `git`/`diff`.
- * Preserves EOF newline additions, removals, and non-LF context markers accurately.
+ * Generate a standard Git-compatible unified diff for a single file without invoking external `git`/`diff`.
+ * Preserves empty-file creation/deletion mode headers, EOF newline changes, and trailing patch newlines.
  * Returns `""` when `oldText === newText`.
  */
 export function generateUnifiedDiff(
@@ -213,8 +222,17 @@ export function generateUnifiedDiff(
     return "";
   }
 
-  const oldLabel = oldText === null ? "/dev/null" : `a/${path}`;
-  const newLabel = newText === null ? "/dev/null" : `b/${path}`;
+  const aPath = formatDiffPath("a", path);
+  const bPath = formatDiffPath("b", path);
+  const gitHeader: string[] = [`diff --git ${aPath} ${bPath}`];
+  if (oldText === null) {
+    gitHeader.push("new file mode 100644");
+  } else if (newText === null) {
+    gitHeader.push("deleted file mode 100644");
+  }
+
+  const oldLabel = oldText === null ? "/dev/null" : aPath;
+  const newLabel = newText === null ? "/dev/null" : bPath;
 
   const oldLines = oldText === null ? [] : splitForDiff(oldText);
   const newLines = newText === null ? [] : splitForDiff(newText);
@@ -245,11 +263,12 @@ export function generateUnifiedDiff(
     }
   }
 
-  const header = [`--- ${oldLabel}`, `+++ ${newLabel}`];
   const firstChanged = changedIndices[0];
   if (firstChanged === undefined) {
-    return `${header.join("\n")}\n`;
+    return `${gitHeader.join("\n")}\n`;
   }
+
+  const header = [...gitHeader, `--- ${oldLabel}`, `+++ ${newLabel}`];
 
   // Group changed indices into hunks separated by more than 2 * CONTEXT_LINES equal lines
   const hunkRanges: Array<{ start: number; end: number }> = [];
