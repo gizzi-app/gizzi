@@ -14,8 +14,10 @@ import {
 import {
   createDefaultHandler,
   createTokenExchangeCallback,
+  createTokenStoreResolver,
   type GitHubClientFactory,
   handleStaticOrHealthRequest,
+  type TokenStoreResolver,
 } from "./oauth-flow.ts";
 import { applySecurityHtmlHeaders, renderErrorPage } from "./pages.ts";
 import { validateDcrRegistration } from "./redirect-policy.ts";
@@ -24,6 +26,10 @@ const ACCESS_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const REFRESH_TOKEN_IDLE_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days sliding while active
 const CLIENT_REGISTRATION_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
+
+export const PURGE_CURSOR_KV_KEY = "gizzi:purge_cursor:v1" as const;
+const PURGE_CURSOR_TTL_SECONDS = 7 * 24 * 60 * 60; // 7-day safety TTL
+const MAX_PURGE_BATCHES_PER_RUN = 5;
 
 /**
  * Authenticated `/mcp` resource handler seam wired in Layer 3 (`worker/mcp-tools`).
@@ -39,6 +45,7 @@ export interface McpApiHandler {
 export interface CreateWorkerAppOptions {
   readonly mcpHandler?: McpApiHandler;
   readonly createGitHubClient?: GitHubClientFactory;
+  readonly getTokenStore?: TokenStoreResolver;
   readonly now?: () => number;
 }
 
@@ -69,11 +76,14 @@ function buildOAuthProvider(
   mcpOrigin: string,
   options: CreateWorkerAppOptions,
 ): OAuthProvider<WorkerEnv> {
+  const now = options.now ?? (() => Date.now());
+  const getTokenStore = options.getTokenStore ?? createTokenStoreResolver(now);
   const flowDeps = {
     ...(options.createGitHubClient !== undefined
       ? { createGitHubClient: options.createGitHubClient }
       : {}),
-    ...(options.now !== undefined ? { now: options.now } : {}),
+    getTokenStore,
+    now,
   };
 
   const apiHandler = options.mcpHandler ?? DEFAULT_STUB_MCP_HANDLER;
@@ -198,16 +208,34 @@ export function createWorkerApp(
     ): Promise<void> {
       const mcpOrigin = resolveOrigin(env.MCP_ORIGIN, DEFAULT_MCP_ORIGIN);
       const provider = getProvider(mcpOrigin);
-      let cursor: string | undefined;
-      for (let batch = 0; batch < 5; batch += 1) {
+      const savedCursor = await env.OAUTH_KV.get(PURGE_CURSOR_KV_KEY, "text");
+      let cursor: string | undefined =
+        savedCursor !== null && savedCursor.length > 0
+          ? savedCursor
+          : undefined;
+      let completed = false;
+
+      for (let batch = 0; batch < MAX_PURGE_BATCHES_PER_RUN; batch += 1) {
         const result = await provider.purgeExpiredData(
           env,
           cursor !== undefined ? { cursor } : undefined,
         );
         if (result.done || result.cursor === undefined) {
+          completed = true;
+          cursor = undefined;
           break;
         }
         cursor = result.cursor;
+      }
+
+      if (completed) {
+        if (savedCursor !== null) {
+          await env.OAUTH_KV.delete(PURGE_CURSOR_KV_KEY);
+        }
+      } else if (cursor !== undefined) {
+        await env.OAUTH_KV.put(PURGE_CURSOR_KV_KEY, cursor, {
+          expirationTtl: PURGE_CURSOR_TTL_SECONDS,
+        });
       }
     },
   };

@@ -65,14 +65,17 @@ export {
 export {
   createDefaultHandler,
   createTokenExchangeCallback,
+  createTokenStoreResolver,
   defaultCreateGitHubClient,
   type GitHubClientFactory,
   handleStaticOrHealthRequest,
   type OAuthFlowDependencies,
+  type TokenStoreResolver,
 } from "./oauth-flow.ts";
 export {
   applySecurityHtmlHeaders,
   escapeHtml,
+  OAUTH_FORM_HTML_CSP,
   type RenderConsentPageOptions,
   type RenderRepoPickerPageOptions,
   renderConsentPage,
@@ -111,6 +114,7 @@ export {
   default as workerApp,
   type GizziWorkerApp,
   type McpApiHandler,
+  PURGE_CURSOR_KV_KEY,
 } from "./worker.ts";
 
 export const SUPPORTED_MEMFS_VERSION = MEMFS_LAYOUT_VERSION;

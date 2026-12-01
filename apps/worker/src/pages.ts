@@ -6,11 +6,21 @@ import {
 } from "./env.ts";
 import type { AccessibleRepo } from "./github.ts";
 
+/**
+ * CSP for interactive OAuth forms (`/authorize`, `/select-repo`).
+ * Omits `form-action` because Chromium enforces `form-action` across the entire
+ * cross-origin 302 redirect chain of a form POST (GitHub OAuth, SAML IdPs, and
+ * client callback redirects), while `default-src 'none'`, `base-uri 'none'`, and
+ * `frame-ancestors 'none'` still block scripts, framing, and external loads.
+ */
+export const OAUTH_FORM_HTML_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'" as const;
+
 export const SECURITY_HTML_HEADERS: Readonly<Record<string, string>> = {
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "no-store",
   "Content-Security-Policy":
-    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
   "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
@@ -278,10 +288,16 @@ export function escapeHtml(value: string): string {
  */
 export function applySecurityHtmlHeaders(
   headers: Headers,
-  options?: { readonly cacheControl?: string },
+  options?: {
+    readonly cacheControl?: string;
+    readonly allowFormRedirect?: boolean;
+  },
 ): Headers {
   for (const [key, value] of Object.entries(SECURITY_HTML_HEADERS)) {
     headers.set(key, value);
+  }
+  if (options?.allowFormRedirect === true) {
+    headers.set("Content-Security-Policy", OAUTH_FORM_HTML_CSP);
   }
   if (options?.cacheControl !== undefined) {
     headers.set("Cache-Control", options.cacheControl);
@@ -378,7 +394,7 @@ export function renderPrivacyPage(options: StaticPageOptions): string {
     <h2>4. Revocation and deletion</h2>
     <p>You can revoke Gizzi at any time by removing the Gizzi GitHub App installation or revoking OAuth authorization in your GitHub account settings. Revoked GitHub tokens invalidate associated MCP grants on the next refresh.</p>
     <h2>5. Contact</h2>
-    <p>Privacy questions or deletion requests: <a href="mailto:support@gizzi.app">support@gizzi.app</a>.</p>`;
+    <p>Privacy questions or deletion requests: <a href="mailto:hello@gizzi.app">hello@gizzi.app</a>.</p>`;
 
   return renderShell({
     title: "Privacy Policy — Gizzi",
@@ -401,7 +417,7 @@ export function renderTermsPage(options: StaticPageOptions): string {
     <h2>4. No warranty and limitation of liability</h2>
     <p>The service is provided &ldquo;AS IS&rdquo; without warranties of any kind. To the maximum extent permitted by law, Gizzi maintainers are not liable for indirect, incidental, or consequential damages, or for data loss in external repositories.</p>
     <h2>5. Contact</h2>
-    <p>Questions: <a href="mailto:support@gizzi.app">support@gizzi.app</a>.</p>`;
+    <p>Questions: <a href="mailto:hello@gizzi.app">hello@gizzi.app</a>.</p>`;
 
   return renderShell({
     title: "Terms of Service — Gizzi",

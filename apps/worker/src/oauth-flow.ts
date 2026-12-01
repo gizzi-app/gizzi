@@ -23,8 +23,10 @@ import {
   DEFAULT_SITE_ORIGIN,
   GIZZI_OAUTH_SCOPES,
   GIZZI_REQUIRED_SCOPES,
+  GIZZI_SCOPE_OFFLINE,
   GIZZI_SCOPE_READ,
   GIZZI_SCOPE_WRITE,
+  type KVNamespaceLike,
   type OAuthGrantProps,
   resolveOrigin,
   WORKER_SERVICE_NAME,
@@ -61,10 +63,59 @@ const HANDLE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 const SUPPORTED_SCOPES_SET: ReadonlySet<string> = new Set(GIZZI_OAUTH_SCOPES);
 
 export type GitHubClientFactory = (env: WorkerEnv) => GitHubClient;
+export type TokenStoreResolver = (
+  env: WorkerEnv,
+) => Promise<EncryptedTokenStore>;
 
 export interface OAuthFlowDependencies {
   readonly createGitHubClient?: GitHubClientFactory;
+  readonly getTokenStore?: TokenStoreResolver;
   readonly now?: () => number;
+}
+
+/**
+ * Create a per-KV, per-encryption-key memoized resolver for `EncryptedTokenStore`
+ * so overlapping OAuth token refreshes and MCP tool calls share one `inFlightLookups`
+ * map within the Worker isolate (avoiding concurrent single-use GitHub refresh races).
+ */
+export function createTokenStoreResolver(
+  now: () => number = () => Date.now(),
+): TokenStoreResolver {
+  const cache = new WeakMap<
+    KVNamespaceLike,
+    {
+      readonly rawKey: string;
+      readonly promise: Promise<EncryptedTokenStore>;
+    }
+  >();
+
+  return (env: WorkerEnv): Promise<EncryptedTokenStore> => {
+    const existing = cache.get(env.OAUTH_KV);
+    if (
+      existing !== undefined &&
+      existing.rawKey === env.TOKEN_ENCRYPTION_KEY
+    ) {
+      return existing.promise;
+    }
+
+    const rawKey = env.TOKEN_ENCRYPTION_KEY;
+    const promise = parseEncryptionKeyRing(rawKey).then(
+      (keyRing) =>
+        new EncryptedTokenStore({
+          kv: env.OAUTH_KV,
+          keyRing,
+          now,
+        }),
+    );
+    const entry = { rawKey, promise };
+    cache.set(env.OAUTH_KV, entry);
+    promise.catch(() => {
+      if (cache.get(env.OAUTH_KV) === entry) {
+        cache.delete(env.OAUTH_KV);
+      }
+    });
+    return promise;
+  };
 }
 
 interface PickerSessionPayload {
@@ -111,15 +162,18 @@ function htmlResponse(
     readonly status?: number;
     readonly headers?: Headers;
     readonly cacheControl?: string;
+    readonly allowFormRedirect?: boolean;
   } = {},
 ): Response {
   const headers = init.headers ?? new Headers();
-  applySecurityHtmlHeaders(
-    headers,
-    init.cacheControl !== undefined
+  applySecurityHtmlHeaders(headers, {
+    ...(init.cacheControl !== undefined
       ? { cacheControl: init.cacheControl }
-      : undefined,
-  );
+      : {}),
+    ...(init.allowFormRedirect !== undefined
+      ? { allowFormRedirect: init.allowFormRedirect }
+      : {}),
+  });
   return new Response(html, {
     status: init.status ?? 200,
     headers,
@@ -406,17 +460,10 @@ async function completeRepoAuthorization(params: {
   readonly repo: AccessibleRepo;
   readonly tokenBundle: GitHubTokenBundle;
   readonly headers: Headers;
-  readonly now: () => number;
+  readonly getTokenStore: TokenStoreResolver;
 }): Promise<Response> {
   const tokenRecordId = randomBase64Url(24);
-  const tokenKeyRing = await parseEncryptionKeyRing(
-    params.env.TOKEN_ENCRYPTION_KEY,
-  );
-  const tokenStore = new EncryptedTokenStore({
-    kv: params.env.OAUTH_KV,
-    keyRing: tokenKeyRing,
-    now: params.now,
-  });
+  const tokenStore = await params.getTokenStore(params.env);
 
   await tokenStore.saveToken(
     tokenRecordId,
@@ -523,6 +570,7 @@ export function createDefaultHandler(
   const createGitHubClient =
     deps.createGitHubClient ?? defaultCreateGitHubClient;
   const now = deps.now ?? (() => Date.now());
+  const getTokenStore = deps.getTokenStore ?? createTokenStoreResolver(now);
 
   return {
     async fetch(request: Request, env: WorkerEnv): Promise<Response> {
@@ -589,6 +637,7 @@ export function createDefaultHandler(
             return htmlResponse(html, {
               status: 200,
               headers: consent.headers,
+              allowFormRedirect: true,
             });
           }
 
@@ -756,7 +805,7 @@ export function createDefaultHandler(
           const readOnlyRepoCount =
             accessible.repositories.length - writableRepos.length;
 
-          if (writableRepos.length === 1) {
+          if (writableRepos.length === 1 && !accessible.truncated) {
             const singleRepo = writableRepos[0];
             if (singleRepo !== undefined) {
               return await completeRepoAuthorization({
@@ -767,7 +816,7 @@ export function createDefaultHandler(
                 repo: singleRepo,
                 tokenBundle,
                 headers: resumed.headers,
-                now,
+                getTokenStore,
               });
             }
           }
@@ -801,6 +850,7 @@ export function createDefaultHandler(
           return htmlResponse(html, {
             status: 200,
             headers: picker.headers,
+            allowFormRedirect: true,
           });
         }
 
@@ -886,7 +936,11 @@ export function createDefaultHandler(
                     errorMessage:
                       "Could not reach GitHub right now. Please try refreshing again.",
                   }),
-                  { status: 503, headers: rotated.headers },
+                  {
+                    status: 503,
+                    headers: rotated.headers,
+                    allowFormRedirect: true,
+                  },
                 );
               }
               throw err;
@@ -898,7 +952,7 @@ export function createDefaultHandler(
             const readOnlyRepoCount =
               accessible.repositories.length - writableRepos.length;
 
-            if (writableRepos.length === 1) {
+            if (writableRepos.length === 1 && !accessible.truncated) {
               const singleRepo = writableRepos[0];
               if (singleRepo !== undefined) {
                 return await completeRepoAuthorization({
@@ -909,7 +963,7 @@ export function createDefaultHandler(
                   repo: singleRepo,
                   tokenBundle: payload.tokenBundle,
                   headers: clearHeaders,
-                  now,
+                  getTokenStore,
                 });
               }
             }
@@ -937,7 +991,11 @@ export function createDefaultHandler(
                 readOnlyRepoCount,
                 truncated: accessible.truncated,
               }),
-              { status: 200, headers: rotated.headers },
+              {
+                status: 200,
+                headers: rotated.headers,
+                allowFormRedirect: true,
+              },
             );
           }
 
@@ -970,7 +1028,11 @@ export function createDefaultHandler(
                     truncated: payload.truncated,
                     errorMessage: "Please select a repository to connect.",
                   }),
-                  { status: 400, headers: rotated.headers },
+                  {
+                    status: 400,
+                    headers: rotated.headers,
+                    allowFormRedirect: true,
+                  },
                 );
               }
 
@@ -993,7 +1055,7 @@ export function createDefaultHandler(
               repo: selectedRepo,
               tokenBundle: payload.tokenBundle,
               headers: clearHeaders,
-              now,
+              getTokenStore,
             });
           }
 
@@ -1052,11 +1114,15 @@ function isValidOAuthGrantProps(value: unknown): value is OAuthGrantProps {
 /**
  * Create the `tokenExchangeCallback` for `OAuthProvider`.
  *
- * On outer `refresh_token` grants, verifies/refreshes the encrypted GitHub user token:
- * - Permanent GitHub auth expiration/revocation throws `OAuthError("invalid_grant")`,
- *   causing `OAuthProvider` to revoke the stale MCP grant cleanly.
- * - Transient GitHub rate limits or 5xx outages throw `OAuthError("temporarily_unavailable")`,
- *   preserving the grant so the MCP client can retry.
+ * - On `authorization_code` grants: honors `offline_access` consent by returning
+ *   `refreshTokenTTL: 0` whenever `offline_access` was not granted.
+ * - On `refresh_token` grants: verifies/refreshes the encrypted GitHub user token
+ *   through a shared isolate-scoped `EncryptedTokenStore` so concurrent refreshes
+ *   coalesce cleanly:
+ *   - Permanent GitHub auth expiration/revocation throws `OAuthError("invalid_grant")`,
+ *     causing `OAuthProvider` to revoke the stale MCP grant cleanly.
+ *   - Transient GitHub rate limits or 5xx outages throw `OAuthError("temporarily_unavailable")`,
+ *     preserving the grant so the MCP client can retry.
  */
 export function createTokenExchangeCallback(
   deps: OAuthFlowDependencies = {},
@@ -1066,10 +1132,18 @@ export function createTokenExchangeCallback(
   const createGitHubClient =
     deps.createGitHubClient ?? defaultCreateGitHubClient;
   const now = deps.now ?? (() => Date.now());
+  const getTokenStore = deps.getTokenStore ?? createTokenStoreResolver(now);
 
   return async (
     options: TokenExchangeCallbackOptions<WorkerEnv>,
   ): Promise<TokenExchangeCallbackResult | undefined> => {
+    if (options.grantType === GrantType.AUTHORIZATION_CODE) {
+      if (!options.scope.includes(GIZZI_SCOPE_OFFLINE)) {
+        return { refreshTokenTTL: 0 };
+      }
+      return undefined;
+    }
+
     if (options.grantType !== GrantType.REFRESH_TOKEN) {
       return undefined;
     }
@@ -1082,14 +1156,7 @@ export function createTokenExchangeCallback(
     }
 
     const props = options.props;
-    const tokenKeyRing = await parseEncryptionKeyRing(
-      options.env.TOKEN_ENCRYPTION_KEY,
-    );
-    const tokenStore = new EncryptedTokenStore({
-      kv: options.env.OAUTH_KV,
-      keyRing: tokenKeyRing,
-      now,
-    });
+    const tokenStore = await getTokenStore(options.env);
     const github = createGitHubClient(options.env);
 
     try {

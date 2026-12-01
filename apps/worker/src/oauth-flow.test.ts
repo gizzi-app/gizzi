@@ -80,20 +80,29 @@ class TestKv implements KVNamespaceLike {
   async list(options?: KVNamespaceListOptions): Promise<KVNamespaceListResult> {
     const prefix = options?.prefix ?? "";
     const limit = options?.limit ?? 1000;
-    const matching = [...this.data.entries()]
+    const allMatching = [...this.data.entries()]
       .filter(([name]) => name.startsWith(prefix))
-      .sort(([a], [b]) => a.localeCompare(b))
-      .slice(0, limit)
-      .map(([name, entry]) => ({
+      .sort(([a], [b]) => a.localeCompare(b));
+    const startIndex =
+      options?.cursor !== undefined && options.cursor.length > 0
+        ? allMatching.findIndex(([name]) => name > options.cursor!)
+        : 0;
+    if (startIndex === -1) {
+      return { keys: [], list_complete: true };
+    }
+    const page = allMatching.slice(startIndex, startIndex + limit);
+    const hasMore = startIndex + page.length < allMatching.length;
+    const lastKey = page[page.length - 1]?.[0];
+    return {
+      keys: page.map(([name, entry]) => ({
         name,
         ...(entry.expiration !== undefined
           ? { expiration: entry.expiration }
           : {}),
         ...(entry.metadata !== undefined ? { metadata: entry.metadata } : {}),
-      }));
-    return {
-      keys: matching,
-      list_complete: true,
+      })),
+      list_complete: !hasMore,
+      ...(hasMore && lastKey !== undefined ? { cursor: lastKey } : {}),
     };
   }
 }
@@ -151,7 +160,8 @@ interface MockGitHubBehavior {
   accessToken?: string;
   refreshToken?: string;
   repos: readonly MockGitHubRepo[];
-  refreshHandler?: (refreshToken: string) => Response;
+  installationCount?: number;
+  refreshHandler?: (refreshToken: string) => Response | Promise<Response>;
 }
 
 function createMockGitHubFetch(behavior: MockGitHubBehavior) {
@@ -169,7 +179,9 @@ function createMockGitHubFetch(behavior: MockGitHubBehavior) {
       >;
       if (payload.grant_type === "refresh_token") {
         if (behavior.refreshHandler !== undefined) {
-          return behavior.refreshHandler(String(payload.refresh_token ?? ""));
+          return await behavior.refreshHandler(
+            String(payload.refresh_token ?? ""),
+          );
         }
         return Response.json({
           access_token: "ghu_refreshed_token",
@@ -196,19 +208,22 @@ function createMockGitHubFetch(behavior: MockGitHubBehavior) {
     }
 
     if (parsed.pathname === "/user/installations") {
-      return Response.json({
-        installations: [
-          {
-            id: 7001,
-            permissions: { contents: "write", metadata: "read" },
-          },
-        ],
-      });
+      const count = behavior.installationCount ?? 1;
+      const installations = Array.from({ length: count }, (_, idx) => ({
+        id: 7001 + idx,
+        permissions: { contents: "write", metadata: "read" },
+      }));
+      return Response.json({ installations });
     }
 
-    if (parsed.pathname === "/user/installations/7001/repositories") {
+    const instMatch = /^\/user\/installations\/(\d+)\/repositories$/.exec(
+      parsed.pathname,
+    );
+    if (instMatch !== null) {
+      const instId = Number(instMatch[1]);
+      const list = instId === 7001 ? behavior.repos : [];
       return Response.json({
-        repositories: behavior.repos.map((repo) => {
+        repositories: list.map((repo) => {
           const [owner, name] = repo.fullName.split("/");
           return {
             id: repo.id,
@@ -542,6 +557,7 @@ describe("Worker Layer 2 — OAuth 2.1, Host Isolation, Consent & Repo Picker", 
     approveForm.append("decision", "approve");
     approveForm.append("scope", "memory:read");
     approveForm.append("scope", "memory:write");
+    approveForm.append("scope", "offline_access");
 
     const approveRes = await app.fetch(
       new Request(`${MCP_ORIGIN}/authorize`, {
@@ -630,7 +646,7 @@ describe("Worker Layer 2 — OAuth 2.1, Host Isolation, Consent & Repo Picker", 
       resource: string;
     };
     expect(tokenBody.resource).toBe(`${MCP_ORIGIN}/mcp`);
-    expect(tokenBody.scope).toBe("memory:read memory:write");
+    expect(tokenBody.scope).toBe("memory:read memory:write offline_access");
     expect(tokenBody.refresh_token.length).toBeGreaterThan(16);
 
     // 8. Authenticated /mcp dispatch receives non-secret OAuthGrantProps + verified scopes
@@ -647,7 +663,11 @@ describe("Worker Layer 2 — OAuth 2.1, Host Isolation, Consent & Repo Picker", 
       createExecCtx(),
     );
     expect(mcpRes.status).toBe(200);
-    expect(capturedAuth.scope).toEqual(["memory:read", "memory:write"]);
+    expect(capturedAuth.scope).toEqual([
+      "memory:read",
+      "memory:write",
+      "offline_access",
+    ]);
     expect(capturedAuth.props?.githubUserId).toBe(4242);
     expect(capturedAuth.props?.githubLogin).toBe("kaaloo");
     expect(capturedAuth.props?.repoFullName).toBe("kaaloo/agent-memory");
@@ -1281,6 +1301,11 @@ describe("Worker Layer 2 — OAuth 2.1, Host Isolation, Consent & Repo Picker", 
     const c = await app.fetch(new Request(authUrl), env, createExecCtx());
     jar.ingest(c);
     const h = extractHiddenInput(await c.text(), "handle");
+    const refreshApproveForm = new URLSearchParams();
+    refreshApproveForm.append("handle", h);
+    refreshApproveForm.append("decision", "approve");
+    refreshApproveForm.append("scope", "memory:read");
+    refreshApproveForm.append("scope", "offline_access");
     const a = await app.fetch(
       new Request(`${MCP_ORIGIN}/authorize`, {
         method: "POST",
@@ -1288,11 +1313,7 @@ describe("Worker Layer 2 — OAuth 2.1, Host Isolation, Consent & Repo Picker", 
           "Content-Type": "application/x-www-form-urlencoded",
           Cookie: jar.header(),
         },
-        body: new URLSearchParams({
-          handle: h,
-          decision: "approve",
-          scope: "memory:read",
-        }).toString(),
+        body: refreshApproveForm.toString(),
       }),
       env,
       createExecCtx(),
@@ -1537,5 +1558,513 @@ describe("Worker Layer 2 — OAuth 2.1, Host Isolation, Consent & Repo Picker", 
     );
     expect(expiredRes.status).toBe(400);
     expect(await expiredRes.text()).toContain("Session Expired");
+  });
+
+  it("Codex PR #12 regressions: omits form-action 'self' on OAuth redirect forms while locking static pages to form-action 'none'", async () => {
+    const kv = new TestKv();
+    const env = createTestEnv(kv);
+    const app = createWorkerApp({
+      createGitHubClient: (e) =>
+        new GitHubClient({
+          clientId: e.GITHUB_APP_CLIENT_ID,
+          clientSecret: e.GITHUB_APP_CLIENT_SECRET,
+          apiOrigin: GITHUB_API_ORIGIN,
+          webOrigin: GITHUB_ORIGIN,
+          fetchImpl: createMockGitHubFetch({ repos: [] }),
+        }),
+    });
+
+    // Static pages disallow forms completely
+    const landing = await app.fetch(
+      new Request(`${SITE_ORIGIN}/`),
+      env,
+      createExecCtx(),
+    );
+    expect(landing.headers.get("Content-Security-Policy")).toContain(
+      "form-action 'none'",
+    );
+
+    // Consent form and repo-picker form MUST NOT send `form-action 'self'` so Chromium allows OAuth 302 redirect chains
+    const client = await registerDcrClient(app, env, {
+      clientName: "Antigravity Cloud",
+      redirectUris: [ANTIGRAVITY_CLOUD_CALLBACK],
+    });
+    const codeChallenge = await sha256Base64Url(
+      "csp_verifier_abcdefghijklmnopqrstuvwxyz_012345678",
+    );
+    const jar = new CookieJar();
+    const authUrl = new URL(`${MCP_ORIGIN}/authorize`);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", client.client_id);
+    authUrl.searchParams.set("redirect_uri", ANTIGRAVITY_CLOUD_CALLBACK);
+    authUrl.searchParams.set("state", "csp-state");
+    authUrl.searchParams.set("code_challenge", codeChallenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("resource", `${MCP_ORIGIN}/mcp`);
+
+    const consentRes = await app.fetch(
+      new Request(authUrl),
+      env,
+      createExecCtx(),
+    );
+    jar.ingest(consentRes);
+    const consentCsp = consentRes.headers.get("Content-Security-Policy") ?? "";
+    expect(consentCsp).toContain("frame-ancestors 'none'");
+    expect(consentCsp).toContain("default-src 'none'");
+    expect(consentCsp).not.toContain("form-action");
+
+    const consentHandle = extractHiddenInput(await consentRes.text(), "handle");
+    const approveRes = await app.fetch(
+      new Request(`${MCP_ORIGIN}/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Cookie: jar.header(),
+        },
+        body: new URLSearchParams({
+          handle: consentHandle,
+          decision: "approve",
+          scope: "memory:read",
+        }).toString(),
+      }),
+      env,
+      createExecCtx(),
+    );
+    jar.ingest(approveRes);
+    const st =
+      new URL(approveRes.headers.get("Location") ?? "").searchParams.get(
+        "state",
+      ) ?? "";
+
+    const pickerRes = await app.fetch(
+      new Request(
+        `${MCP_ORIGIN}/callback?code=gh_code_csp&state=${encodeURIComponent(st)}`,
+        { headers: { Cookie: jar.header() } },
+      ),
+      env,
+      createExecCtx(),
+    );
+    const pickerCsp = pickerRes.headers.get("Content-Security-Policy") ?? "";
+    expect(pickerCsp).toContain("frame-ancestors 'none'");
+    expect(pickerCsp).not.toContain("form-action");
+  });
+
+  it("Codex PR #12 regressions: omits refresh_token when offline_access was not granted", async () => {
+    const kv = new TestKv();
+    const env = createTestEnv(kv);
+    const app = createWorkerApp({
+      createGitHubClient: (e) =>
+        new GitHubClient({
+          clientId: e.GITHUB_APP_CLIENT_ID,
+          clientSecret: e.GITHUB_APP_CLIENT_SECRET,
+          apiOrigin: GITHUB_API_ORIGIN,
+          webOrigin: GITHUB_ORIGIN,
+          fetchImpl: createMockGitHubFetch({
+            repos: [
+              {
+                id: 501,
+                fullName: "kaaloo/agent-memory",
+                defaultBranch: "main",
+                private: true,
+                canWrite: true,
+              },
+            ],
+          }),
+        }),
+    });
+
+    const client = await registerDcrClient(app, env, {
+      clientName: "Antigravity Cloud",
+      redirectUris: [ANTIGRAVITY_CLOUD_CALLBACK],
+    });
+    const codeVerifier = "no_offline_verifier_abcdefghijklmnopqrstuvwxyz_0123";
+    const codeChallenge = await sha256Base64Url(codeVerifier);
+    const jar = new CookieJar();
+
+    const authUrl = new URL(`${MCP_ORIGIN}/authorize`);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", client.client_id);
+    authUrl.searchParams.set("redirect_uri", ANTIGRAVITY_CLOUD_CALLBACK);
+    authUrl.searchParams.set(
+      "scope",
+      "memory:read memory:write offline_access",
+    );
+    authUrl.searchParams.set("state", "no-offline");
+    authUrl.searchParams.set("code_challenge", codeChallenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("resource", `${MCP_ORIGIN}/mcp`);
+
+    const c = await app.fetch(new Request(authUrl), env, createExecCtx());
+    jar.ingest(c);
+    const h = extractHiddenInput(await c.text(), "handle");
+
+    // User unchecks offline_access (approves only memory:read)
+    const a = await app.fetch(
+      new Request(`${MCP_ORIGIN}/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Cookie: jar.header(),
+        },
+        body: new URLSearchParams({
+          handle: h,
+          decision: "approve",
+          scope: "memory:read",
+        }).toString(),
+      }),
+      env,
+      createExecCtx(),
+    );
+    jar.ingest(a);
+    const st =
+      new URL(a.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    const cb = await app.fetch(
+      new Request(
+        `${MCP_ORIGIN}/callback?code=gh_no_offline&state=${encodeURIComponent(st)}`,
+        { headers: { Cookie: jar.header() } },
+      ),
+      env,
+      createExecCtx(),
+    );
+    const code =
+      new URL(cb.headers.get("Location") ?? "").searchParams.get("code") ?? "";
+
+    const tokRes = await app.fetch(
+      new Request(`${MCP_ORIGIN}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: ANTIGRAVITY_CLOUD_CALLBACK,
+          client_id: client.client_id,
+          code_verifier: codeVerifier,
+          resource: `${MCP_ORIGIN}/mcp`,
+        }).toString(),
+      }),
+      env,
+      createExecCtx(),
+    );
+    expect(tokRes.status).toBe(200);
+    const tok = (await tokRes.json()) as {
+      access_token: string;
+      refresh_token?: string;
+    };
+    expect(tok.access_token.length).toBeGreaterThan(16);
+    expect(tok.refresh_token).toBeUndefined();
+  });
+
+  it("Codex PR #12 regressions: refuses to auto-select a single writable repo when discovery is truncated", async () => {
+    const kv = new TestKv();
+    const env = createTestEnv(kv);
+    const app = createWorkerApp({
+      createGitHubClient: (e) =>
+        new GitHubClient({
+          clientId: e.GITHUB_APP_CLIENT_ID,
+          clientSecret: e.GITHUB_APP_CLIENT_SECRET,
+          apiOrigin: GITHUB_API_ORIGIN,
+          webOrigin: GITHUB_ORIGIN,
+          fetchImpl: createMockGitHubFetch({
+            installationCount: 21, // Exceeds MAX_INSTALLATIONS_SCAN (20) -> truncated: true
+            repos: [
+              {
+                id: 601,
+                fullName: "kaaloo/agent-memory",
+                defaultBranch: "main",
+                private: true,
+                canWrite: true,
+              },
+            ],
+          }),
+        }),
+    });
+
+    const client = await registerDcrClient(app, env, {
+      clientName: "Antigravity Cloud",
+      redirectUris: [ANTIGRAVITY_CLOUD_CALLBACK],
+    });
+    const codeChallenge = await sha256Base64Url(
+      "trunc_verifier_abcdefghijklmnopqrstuvwxyz_0123456",
+    );
+    const jar = new CookieJar();
+
+    const authUrl = new URL(`${MCP_ORIGIN}/authorize`);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", client.client_id);
+    authUrl.searchParams.set("redirect_uri", ANTIGRAVITY_CLOUD_CALLBACK);
+    authUrl.searchParams.set("state", "trunc-state");
+    authUrl.searchParams.set("code_challenge", codeChallenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("resource", `${MCP_ORIGIN}/mcp`);
+
+    const c = await app.fetch(new Request(authUrl), env, createExecCtx());
+    jar.ingest(c);
+    const h = extractHiddenInput(await c.text(), "handle");
+    const a = await app.fetch(
+      new Request(`${MCP_ORIGIN}/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Cookie: jar.header(),
+        },
+        body: new URLSearchParams({
+          handle: h,
+          decision: "approve",
+          scope: "memory:read",
+        }).toString(),
+      }),
+      env,
+      createExecCtx(),
+    );
+    jar.ingest(a);
+    const st =
+      new URL(a.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+
+    // Callback MUST show the picker with truncation warning instead of 302 auto-selecting
+    const cbRes = await app.fetch(
+      new Request(
+        `${MCP_ORIGIN}/callback?code=gh_trunc&state=${encodeURIComponent(st)}`,
+        { headers: { Cookie: jar.header() } },
+      ),
+      env,
+      createExecCtx(),
+    );
+    expect(cbRes.status).toBe(200);
+    jar.ingest(cbRes);
+    const cbHtml = await cbRes.text();
+    expect(cbHtml).toContain("kaaloo/agent-memory");
+    expect(cbHtml).toContain("first batch of accessible repositories");
+    const pickerHandle = extractHiddenInput(cbHtml, "handle");
+
+    // Refresh MUST also keep showing the picker while truncated === true
+    const refreshRes = await app.fetch(
+      new Request(`${MCP_ORIGIN}/select-repo`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Cookie: jar.header(),
+        },
+        body: new URLSearchParams({
+          handle: pickerHandle,
+          action: "refresh",
+        }).toString(),
+      }),
+      env,
+      createExecCtx(),
+    );
+    expect(refreshRes.status).toBe(200);
+    expect(await refreshRes.text()).toContain(
+      "first batch of accessible repositories",
+    );
+  });
+
+  it("Codex PR #12 regressions: shares refresh single-flight across concurrent tokenExchangeCallback invocations", async () => {
+    const kv = new TestKv();
+    const env = createTestEnv(kv);
+    let nowMs = 1_760_000_000_000;
+    let refreshCalls = 0;
+    let releaseFirstRefresh: () => void = () => {};
+    const firstRefreshGate = new Promise<void>((resolve) => {
+      releaseFirstRefresh = resolve;
+    });
+
+    const app = createWorkerApp({
+      now: () => nowMs,
+      createGitHubClient: (e) =>
+        new GitHubClient({
+          clientId: e.GITHUB_APP_CLIENT_ID,
+          clientSecret: e.GITHUB_APP_CLIENT_SECRET,
+          apiOrigin: GITHUB_API_ORIGIN,
+          webOrigin: GITHUB_ORIGIN,
+          fetchImpl: createMockGitHubFetch({
+            repos: [
+              {
+                id: 701,
+                fullName: "kaaloo/agent-memory",
+                defaultBranch: "main",
+                private: true,
+                canWrite: true,
+              },
+            ],
+            refreshHandler: async () => {
+              refreshCalls += 1;
+              if (refreshCalls === 1) {
+                await firstRefreshGate;
+                return Response.json({
+                  access_token: "ghu_coalesced_access",
+                  expires_in: 28_800,
+                  refresh_token: "ghr_coalesced_refresh",
+                  refresh_token_expires_in: 15_552_000,
+                });
+              }
+              // Simulate GitHub single-use refresh token rejection if a second concurrent call slips through
+              return Response.json({
+                error: "bad_refresh_token",
+                error_description: "Refresh token already rotated.",
+              });
+            },
+          }),
+          now: () => nowMs,
+        }),
+    });
+
+    const client = await registerDcrClient(app, env, {
+      clientName: "Antigravity Cloud",
+      redirectUris: [ANTIGRAVITY_CLOUD_CALLBACK],
+    });
+    const codeVerifier = "coalesce_verifier_abcdefghijklmnopqrstuvwxyz_012345";
+    const codeChallenge = await sha256Base64Url(codeVerifier);
+    const jar = new CookieJar();
+
+    const authUrl = new URL(`${MCP_ORIGIN}/authorize`);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", client.client_id);
+    authUrl.searchParams.set("redirect_uri", ANTIGRAVITY_CLOUD_CALLBACK);
+    authUrl.searchParams.set("scope", "memory:read offline_access");
+    authUrl.searchParams.set("state", "coalesce-state");
+    authUrl.searchParams.set("code_challenge", codeChallenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("resource", `${MCP_ORIGIN}/mcp`);
+
+    const c = await app.fetch(new Request(authUrl), env, createExecCtx());
+    jar.ingest(c);
+    const h = extractHiddenInput(await c.text(), "handle");
+    const approveForm = new URLSearchParams();
+    approveForm.append("handle", h);
+    approveForm.append("decision", "approve");
+    approveForm.append("scope", "memory:read");
+    approveForm.append("scope", "offline_access");
+    const a = await app.fetch(
+      new Request(`${MCP_ORIGIN}/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Cookie: jar.header(),
+        },
+        body: approveForm.toString(),
+      }),
+      env,
+      createExecCtx(),
+    );
+    jar.ingest(a);
+    const st =
+      new URL(a.headers.get("Location") ?? "").searchParams.get("state") ?? "";
+    const cb = await app.fetch(
+      new Request(
+        `${MCP_ORIGIN}/callback?code=gh_coalesce&state=${encodeURIComponent(st)}`,
+        { headers: { Cookie: jar.header() } },
+      ),
+      env,
+      createExecCtx(),
+    );
+    const code =
+      new URL(cb.headers.get("Location") ?? "").searchParams.get("code") ?? "";
+
+    const tokRes = await app.fetch(
+      new Request(`${MCP_ORIGIN}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: ANTIGRAVITY_CLOUD_CALLBACK,
+          client_id: client.client_id,
+          code_verifier: codeVerifier,
+          resource: `${MCP_ORIGIN}/mcp`,
+        }).toString(),
+      }),
+      env,
+      createExecCtx(),
+    );
+    const { refresh_token } = (await tokRes.json()) as {
+      refresh_token: string;
+    };
+
+    // Advance 8 hours so GitHub access token needs refresh, then trigger TWO concurrent outer refresh requests
+    nowMs += 8 * 60 * 60 * 1000;
+    const callRefresh = () =>
+      app.fetch(
+        new Request(`${MCP_ORIGIN}/oauth/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token,
+            client_id: client.client_id,
+            resource: `${MCP_ORIGIN}/mcp`,
+          }).toString(),
+        }),
+        env,
+        createExecCtx(),
+      );
+
+    const p1 = callRefresh();
+    const p2 = callRefresh();
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseFirstRefresh();
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    // Single-flight ensures GitHub refresh endpoint was called ONCE and NEITHER revoked the grant
+    expect(refreshCalls).toBe(1);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect([...kv.data.keys()].some((k) => k.startsWith("gh_tok:"))).toBe(true);
+  });
+
+  it("Codex PR #12 regressions: persists purgeExpiredData cursor across scheduled invocations and cleans up orphaned tokens after >250 grants", async () => {
+    const kv = new TestKv();
+    const env = createTestEnv(kv);
+    const app = createWorkerApp();
+
+    // Register a live client so the 260 live grants survive and fill more than 5 batches of 50
+    const client = await registerDcrClient(app, env, {
+      clientName: "Antigravity Cloud",
+      redirectUris: [ANTIGRAVITY_CLOUD_CALLBACK],
+    });
+    const futureExp = Math.floor(Date.now() / 1000) + 86_400;
+    for (let i = 0; i < 260; i += 1) {
+      const id = String(i).padStart(4, "0");
+      await kv.put(
+        `grant:u1:g${id}`,
+        JSON.stringify({
+          id: `g${id}`,
+          clientId: client.client_id,
+          userId: "u1",
+          scope: ["memory:read"],
+          metadata: {},
+          encryptedProps: "enc",
+          createdAt: futureExp - 1000,
+          expiresAt: futureExp,
+        }),
+      );
+    }
+    // Add an orphaned token whose grant does not exist (reachable only after the grant sweep finishes)
+    await kv.put(
+      "token:u1:missing-grant:orphan1",
+      JSON.stringify({
+        id: "orphan1",
+        grantId: "missing-grant",
+        userId: "u1",
+        createdAt: futureExp - 1000,
+        expiresAt: futureExp,
+        wrappedEncryptionKey: "k",
+        grant: {
+          clientId: client.client_id,
+          scope: ["memory:read"],
+          encryptedProps: "enc",
+        },
+      }),
+    );
+
+    // First scheduled invocation checks 250 grants (5 batches x 50), saves cursor, orphan still present
+    await app.scheduled({} as ScheduledController, env, createExecCtx());
+    expect(kv.data.has("gizzi:purge_cursor:v1")).toBe(true);
+    expect(kv.data.has("token:u1:missing-grant:orphan1")).toBe(true);
+
+    // Second scheduled invocation resumes from persisted cursor, finishes grants + purges orphan, clears cursor
+    await app.scheduled({} as ScheduledController, env, createExecCtx());
+    expect(kv.data.has("token:u1:missing-grant:orphan1")).toBe(false);
+    expect(kv.data.has("gizzi:purge_cursor:v1")).toBe(false);
   });
 });
