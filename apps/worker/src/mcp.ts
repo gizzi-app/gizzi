@@ -4,17 +4,21 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 import {
   buildInitScaffold,
+  cloneTree,
   type FileWrite,
   hasGitMetadataSegment,
+  isMemoryFilePath,
   isSkillPath,
   listTree,
   MEMFS_CONFIG_PATH,
   MEMORY_INDEX_FILENAME,
+  type MemoryTree,
   normalizeRelPath,
   planCommit,
   renderBootPrompt,
   runDoctor,
   searchTree,
+  utf8ByteLength,
 } from "@gizzi/memfs";
 import {
   DEFAULT_MCP_ORIGIN,
@@ -29,6 +33,7 @@ import {
   GitHubApiError,
   type GitHubClient,
   isValidGitRefName,
+  type MemorySnapshot,
 } from "./github.ts";
 import {
   createTokenStoreResolver,
@@ -49,6 +54,8 @@ export const SUPPORTED_MCP_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
 ]);
 
 export const MAX_MCP_REQUEST_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_COMMIT_FILE_BYTES = 512 * 1024; // 512 KiB per file (matches loadMemorySnapshot cap)
+const OVERSIZED_PLACEHOLDER = "[oversized file omitted from snapshot]\n";
 const MAX_WRITES_PER_COMMIT = 100;
 const MAX_DELETIONS_PER_COMMIT = 100;
 const MAX_SEARCH_MATCHES = 500;
@@ -808,6 +815,38 @@ async function resolveGitHubAccessToken(params: {
   return accessToken;
 }
 
+function buildValidationTree(
+  snapshot: MemorySnapshot,
+  omitPaths: ReadonlySet<string> = new Set(),
+): MemoryTree {
+  if (
+    snapshot.skippedBinaryPaths.length === 0 &&
+    snapshot.skippedOversizedPaths.length === 0
+  ) {
+    return snapshot.tree;
+  }
+  const tree = cloneTree(snapshot.tree);
+  for (const relPath of snapshot.skippedBinaryPaths) {
+    if (
+      !isMemoryFilePath(relPath) &&
+      !omitPaths.has(relPath) &&
+      !Object.hasOwn(tree, relPath)
+    ) {
+      tree[relPath] = "";
+    }
+  }
+  for (const relPath of snapshot.skippedOversizedPaths) {
+    if (
+      isSkillPath(relPath) &&
+      !omitPaths.has(relPath) &&
+      !Object.hasOwn(tree, relPath)
+    ) {
+      tree[relPath] = OVERSIZED_PLACEHOLDER;
+    }
+  }
+  return tree;
+}
+
 async function handleBootTool(params: {
   readonly args: Record<string, unknown>;
   readonly props: OAuthGrantProps;
@@ -822,7 +861,6 @@ async function handleBootTool(params: {
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
-    pathFilter: (relPath) => !isSkillPath(relPath),
   });
 
   if (snapshot.isEmpty) {
@@ -842,7 +880,7 @@ async function handleBootTool(params: {
   }
 
   const prompt = renderBootPrompt(snapshot.tree);
-  const report = runDoctor(snapshot.tree);
+  const report = runDoctor(buildValidationTree(snapshot));
   const warnings = [...report.warnings];
   if (snapshot.truncated) {
     warnings.push(
@@ -1011,34 +1049,43 @@ async function handleCommitTool(params: {
     );
   }
 
+  for (const w of writes) {
+    const byteLength = utf8ByteLength(w.content);
+    if (byteLength > MAX_COMMIT_FILE_BYTES) {
+      return toolError(
+        `File ${JSON.stringify(w.path)} exceeds maximum ${MAX_COMMIT_FILE_BYTES}-byte per-file commit limit (${byteLength} bytes). Split or trim the file before committing.`,
+        {
+          code: "FILE_TOO_LARGE",
+          path: w.path,
+          byteLength,
+          maxBytes: MAX_COMMIT_FILE_BYTES,
+        },
+      );
+    }
+  }
+
+  const normalizedWritePaths = new Set<string>();
   const normalizedRequestedPaths = new Set<string>();
-  let touchesSkills = false;
   for (const w of writes) {
     const norm = normalizeRelPath(w.path);
     if (norm !== null) {
+      normalizedWritePaths.add(norm);
       normalizedRequestedPaths.add(norm);
-      if (isSkillPath(norm)) {
-        touchesSkills = true;
-      }
     }
   }
   for (const d of deletions) {
     const norm = normalizeRelPath(d);
     if (norm !== null) {
       normalizedRequestedPaths.add(norm);
-      if (isSkillPath(norm)) {
-        touchesSkills = true;
-      }
     }
   }
 
+  // Load full repository snapshot (including skills/**) so Markdown links to skills
+  // and path collisions are validated accurately during memory-only commits.
   const snapshot = await params.github.loadMemorySnapshot(params.accessToken, {
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
-    ...(touchesSkills
-      ? {}
-      : { pathFilter: (relPath: string) => !isSkillPath(relPath) }),
   });
 
   if (snapshot.isEmpty || snapshot.headOid === null) {
@@ -1064,8 +1111,10 @@ async function handleCommitTool(params: {
     );
   }
 
+  // Only block commits when non-skill memory/config files were skipped as oversized;
+  // pre-existing oversized skills/** remain recoverable via overwrite or deletion.
   const blockingOversized = snapshot.skippedOversizedPaths.filter(
-    (p) => !isSkillPath(p) || normalizedRequestedPaths.has(p),
+    (p) => !isSkillPath(p),
   );
   if (blockingOversized.length > 0) {
     return toolError(
@@ -1108,7 +1157,8 @@ async function handleCommitTool(params: {
     );
   }
 
-  const plan = planCommit(snapshot.tree, {
+  const baseTree = buildValidationTree(snapshot, normalizedWritePaths);
+  const plan = planCommit(baseTree, {
     writes,
     deletions,
     autoIndex,
@@ -1352,10 +1402,9 @@ async function handleDoctorTool(params: {
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
-    pathFilter: (relPath) => !isSkillPath(relPath),
   });
 
-  const report = runDoctor(snapshot.tree);
+  const report = runDoctor(buildValidationTree(snapshot));
   const lines = [
     `Doctor (${params.props.repoFullName}@${branch}): ${report.ok ? "OK" : "FAILED"}`,
     `Core budget: ${report.rootChars}/${report.rootMaxChars} chars (~${report.rootTokensEst} tokens), ${report.rootFileCount} root files, ${report.contentFileCount} total content files.`,
@@ -1401,11 +1450,22 @@ async function handleInitTool(params: {
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
-    pathFilter: (relPath) => !isSkillPath(relPath),
   });
+
+  const existingKeys = Object.keys(snapshot.tree);
+  // If an empty-repo bootstrap commit wrote only `.memfs.config.json` and the
+  // follow-up scaffold commit failed transiently, allow retrying `init` to finish.
+  const isPartialBootstrap =
+    !snapshot.isEmpty &&
+    !snapshot.truncated &&
+    existingKeys.length === 1 &&
+    existingKeys[0] === MEMFS_CONFIG_PATH &&
+    snapshot.skippedBinaryPaths.length === 0 &&
+    snapshot.skippedOversizedPaths.length === 0;
 
   if (
     !snapshot.isEmpty &&
+    !isPartialBootstrap &&
     (Object.hasOwn(snapshot.tree, MEMFS_CONFIG_PATH) ||
       Object.hasOwn(snapshot.tree, MEMORY_INDEX_FILENAME) ||
       snapshot.skippedOversizedPaths.includes(MEMFS_CONFIG_PATH) ||
@@ -1503,7 +1563,10 @@ async function handleInitTool(params: {
     );
   }
 
-  if (snapshot.truncated || snapshot.skippedOversizedPaths.length > 0) {
+  const blockingOversized = snapshot.skippedOversizedPaths.filter(
+    (p) => !isSkillPath(p),
+  );
+  if (snapshot.truncated || blockingOversized.length > 0) {
     return toolError(
       "Repository snapshot is incomplete (truncated or contains oversized files); refusing to initialize.",
       {
@@ -1511,7 +1574,7 @@ async function handleInitTool(params: {
         repo: params.props.repoFullName,
         branch,
         headOid: snapshot.headOid,
-        skippedOversizedPaths: snapshot.skippedOversizedPaths,
+        skippedOversizedPaths: blockingOversized,
       },
     );
   }
@@ -1531,7 +1594,7 @@ async function handleInitTool(params: {
     }
   }
 
-  const plan = planCommit(snapshot.tree, {
+  const plan = planCommit(buildValidationTree(snapshot), {
     writes,
     allowConfigChange: true,
   });

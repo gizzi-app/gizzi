@@ -149,6 +149,7 @@ class FakeGitHubRepoServer {
   readFileGraphqlCount = 0;
   truncatedTree = false;
   failNextCommitConflict = false;
+  failNextCommitStatus: number | null = null;
 
   private rebuildBlobIndex(): Array<{
     readonly path: string;
@@ -387,6 +388,14 @@ class FakeGitHubRepoServer {
       }
 
       if (query.includes("mutation CreateSignedMemoryCommit")) {
+        if (this.failNextCommitStatus !== null) {
+          const status = this.failNextCommitStatus;
+          this.failNextCommitStatus = null;
+          return Response.json(
+            { message: "Simulated upstream outage" },
+            { status },
+          );
+        }
         const inputObj = variables.input as {
           expectedHeadOid: string;
           fileChanges: {
@@ -885,7 +894,10 @@ describe("Worker Layer 3 — Streamable HTTP /mcp & all 8 MemFS v2 MCP tools", (
 
     const docRes = await callTool("doctor");
     expect(docRes.isError).toBeUndefined();
-    expect((docRes.structuredContent?.report as { ok: boolean }).ok).toBe(true);
+    const docReport = docRes.structuredContent?.report as
+      | { ok: boolean }
+      | undefined;
+    expect(docReport?.ok).toBe(true);
 
     // 4. read single file uses 1 GraphQL call; handles missing, directory, and binary cleanly
     const readCountBefore = ghServer.readFileGraphqlCount;
@@ -944,9 +956,12 @@ describe("Worker Layer 3 — Streamable HTTP /mcp & all 8 MemFS v2 MCP tools", (
     });
     expect(workflowCommit.isError).toBe(true);
 
-    const currentConfig = JSON.parse(
-      ghServer.files.get(".memfs.config.json")!.content,
-    ) as Record<string, unknown>;
+    const currentConfigRaw = ghServer.files.get(".memfs.config.json")?.content;
+    expect(currentConfigRaw).toBeDefined();
+    const currentConfig = JSON.parse(currentConfigRaw ?? "{}") as Record<
+      string,
+      unknown
+    >;
     const updatedConfigContent = `${JSON.stringify(
       { ...currentConfig, maxCoreMemoryCharacters: 28_000 },
       null,
@@ -1010,9 +1025,9 @@ describe("Worker Layer 3 — Streamable HTTP /mcp & all 8 MemFS v2 MCP tools", (
     expect(listOnlySkills.structuredContent?.count).toBe(1);
 
     const listNoSkills = await callTool("list", { include_skills: false });
-    const noSkillPaths = (
-      listNoSkills.structuredContent?.entries as Array<{ path: string }>
-    ).map((e) => e.path);
+    const noSkillEntries = (listNoSkills.structuredContent?.entries ??
+      []) as Array<{ path: string }>;
+    const noSkillPaths = noSkillEntries.map((e) => e.path);
     expect(noSkillPaths.some((p) => p.startsWith("skills/"))).toBe(false);
 
     // 9. search supports literal + linear-time regex and respects include_skills
@@ -1260,5 +1275,259 @@ describe("Worker Layer 3 — Streamable HTTP /mcp & all 8 MemFS v2 MCP tools", (
     });
     expect(raceCommit.isError).toBe(true);
     expect(raceCommit.structuredContent?.code).toBe("CONFLICT");
+  });
+
+  it("Codex PR #14 regressions: preserves skill link targets during memory-only commits, doctor, and boot", async () => {
+    const kv = new MemoryKv();
+    const ghServer = new FakeGitHubRepoServer();
+    const env = createTestEnv(kv);
+    const nowMs = Date.UTC(2026, 11, 1, 21, 30, 0);
+
+    const app = createWorkerApp({
+      now: () => nowMs,
+      createGitHubClient: (e) =>
+        new GitHubClient({
+          clientId: e.GITHUB_APP_CLIENT_ID,
+          clientSecret: e.GITHUB_APP_CLIENT_SECRET,
+          apiOrigin: GITHUB_API_ORIGIN,
+          webOrigin: GITHUB_ORIGIN,
+          fetchImpl: ghServer.fetchImpl,
+          now: () => nowMs,
+        }),
+    });
+
+    const token = await authorizeAndGetAccessToken(app, env, [
+      "memory:read",
+      "memory:write",
+    ]);
+
+    const callTool = async (
+      name: string,
+      args: Record<string, unknown> = {},
+    ) => {
+      const res = await rpcCall(app, env, token, {
+        jsonrpc: "2.0",
+        id: name,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      expect(res.status).toBe(200);
+      return (
+        (await res.json()) as {
+          result: {
+            isError?: boolean;
+            content: Array<{ type: string; text: string }>;
+            structuredContent?: Record<string, unknown>;
+          };
+        }
+      ).result;
+    };
+
+    expect((await callTool("init")).isError).toBeUndefined();
+
+    // Add a canonical skill and link to it from MEMORY.md
+    const existingMemory = ghServer.files.get("MEMORY.md")?.content ?? "";
+    const addSkillAndLink = await callTool("commit", {
+      message: "docs(memory): link canonical git skill from MEMORY.md",
+      writes: [
+        {
+          path: "skills/git/SKILL.md",
+          content: "---\nname: git\ndescription: Git skill\n---\n\nDetails.\n",
+        },
+        {
+          path: "MEMORY.md",
+          content: `See [Git skill](skills/git/SKILL.md) for commit signing.\n\n${existingMemory}`,
+        },
+      ],
+    });
+    expect(addSkillAndLink.isError).toBeUndefined();
+
+    // Unrelated memory-only commit MUST succeed without falsely reporting skills/git/SKILL.md as missing
+    const memoryOnlyCommit = await callTool("commit", {
+      message: "docs(memory): update human preferences",
+      writes: [
+        {
+          path: "human.md",
+          content:
+            "---\nname: human\ndescription: User preferences.\n---\n\nPrefers concise responses.\n",
+        },
+      ],
+    });
+    expect(memoryOnlyCommit.isError).toBeUndefined();
+    expect(memoryOnlyCommit.structuredContent?.committed).toBe(true);
+
+    // doctor and boot also resolve the skill link cleanly
+    const docRes = await callTool("doctor");
+    const report = docRes.structuredContent?.report as
+      | { ok: boolean; errors: string[] }
+      | undefined;
+    expect(report?.ok).toBe(true);
+    expect(report?.errors).toEqual([]);
+
+    const bootRes = await callTool("boot");
+    const bootDoc = bootRes.structuredContent?.doctor as
+      | { ok: boolean; errors: string[] }
+      | undefined;
+    expect(bootDoc?.ok).toBe(true);
+    expect(bootDoc?.errors).toEqual([]);
+  });
+
+  it("Codex PR #14 regressions: recovers cleanly when init fails after bootstrap commit", async () => {
+    const kv = new MemoryKv();
+    const ghServer = new FakeGitHubRepoServer();
+    const env = createTestEnv(kv);
+    const nowMs = Date.UTC(2026, 11, 1, 21, 35, 0);
+
+    const app = createWorkerApp({
+      now: () => nowMs,
+      createGitHubClient: (e) =>
+        new GitHubClient({
+          clientId: e.GITHUB_APP_CLIENT_ID,
+          clientSecret: e.GITHUB_APP_CLIENT_SECRET,
+          apiOrigin: GITHUB_API_ORIGIN,
+          webOrigin: GITHUB_ORIGIN,
+          fetchImpl: ghServer.fetchImpl,
+          now: () => nowMs,
+        }),
+    });
+
+    const token = await authorizeAndGetAccessToken(app, env, [
+      "memory:read",
+      "memory:write",
+    ]);
+
+    const callTool = async (
+      name: string,
+      args: Record<string, unknown> = {},
+    ) => {
+      const res = await rpcCall(app, env, token, {
+        jsonrpc: "2.0",
+        id: name,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      expect(res.status).toBe(200);
+      return (
+        (await res.json()) as {
+          result: {
+            isError?: boolean;
+            content: Array<{ type: string; text: string }>;
+            structuredContent?: Record<string, unknown>;
+          };
+        }
+      ).result;
+    };
+
+    // Simulate transient 503 on the scaffold commit right after initializeEmptyRepo writes .memfs.config.json
+    ghServer.failNextCommitStatus = 503;
+    const failedInit = await callTool("init");
+    expect(failedInit.isError).toBe(true);
+    expect([...ghServer.files.keys()]).toEqual([".memfs.config.json"]);
+
+    // Retrying init resumes partial bootstrap and creates MEMORY.md + core memory files
+    const recoveredInit = await callTool("init");
+    expect(recoveredInit.isError).toBeUndefined();
+    expect(recoveredInit.structuredContent?.initialized).toBe(true);
+    expect(ghServer.files.has("MEMORY.md")).toBe(true);
+    expect(ghServer.files.has("human.md")).toBe(true);
+    expect(ghServer.files.has("persona.md")).toBe(true);
+
+    // Subsequent init after complete initialization is still rejected
+    const thirdInit = await callTool("init");
+    expect(thirdInit.isError).toBe(true);
+    expect(thirdInit.structuredContent?.code).toBe("ALREADY_INITIALIZED");
+  });
+
+  it("Codex PR #14 regressions: rejects >512 KiB commits and lets commit overwrite or delete pre-existing oversized skills", async () => {
+    const kv = new MemoryKv();
+    const ghServer = new FakeGitHubRepoServer();
+    const env = createTestEnv(kv);
+    const nowMs = Date.UTC(2026, 11, 1, 21, 40, 0);
+
+    const app = createWorkerApp({
+      now: () => nowMs,
+      createGitHubClient: (e) =>
+        new GitHubClient({
+          clientId: e.GITHUB_APP_CLIENT_ID,
+          clientSecret: e.GITHUB_APP_CLIENT_SECRET,
+          apiOrigin: GITHUB_API_ORIGIN,
+          webOrigin: GITHUB_ORIGIN,
+          fetchImpl: ghServer.fetchImpl,
+          now: () => nowMs,
+        }),
+    });
+
+    const token = await authorizeAndGetAccessToken(app, env, [
+      "memory:read",
+      "memory:write",
+    ]);
+
+    const callTool = async (
+      name: string,
+      args: Record<string, unknown> = {},
+    ) => {
+      const res = await rpcCall(app, env, token, {
+        jsonrpc: "2.0",
+        id: name,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      expect(res.status).toBe(200);
+      return (
+        (await res.json()) as {
+          result: {
+            isError?: boolean;
+            content: Array<{ type: string; text: string }>;
+            structuredContent?: Record<string, unknown>;
+          };
+        }
+      ).result;
+    };
+
+    expect((await callTool("init")).isError).toBeUndefined();
+
+    // 1. Refuse creating a >512 KiB skill file so commit never creates an unmaintainable blob
+    const hugeContent = "a".repeat(600 * 1024);
+    const oversizedWrite = await callTool("commit", {
+      message: "feat(skills): oversized skill",
+      writes: [{ path: "skills/large/SKILL.md", content: hugeContent }],
+    });
+    expect(oversizedWrite.isError).toBe(true);
+    expect(oversizedWrite.structuredContent?.code).toBe("FILE_TOO_LARGE");
+    expect(ghServer.files.has("skills/large/SKILL.md")).toBe(false);
+
+    // 2. If a pre-existing >512 KiB skill exists on GitHub, commit can overwrite it with smaller content
+    ghServer.files.set("skills/legacy/huge.md", {
+      content: hugeContent,
+      isBinary: false,
+    });
+    const shrinkRes = await callTool("commit", {
+      message: "refactor(skills): shrink legacy oversized skill",
+      writes: [
+        {
+          path: "skills/legacy/huge.md",
+          content:
+            "---\nname: legacy\ndescription: Trimmed.\n---\n\nTrimmed.\n",
+        },
+      ],
+    });
+    expect(shrinkRes.isError).toBeUndefined();
+    expect(shrinkRes.structuredContent?.committed).toBe(true);
+    expect(ghServer.files.get("skills/legacy/huge.md")?.content).toContain(
+      "Trimmed.",
+    );
+
+    // 3. And if another pre-existing >512 KiB skill exists, commit can delete it cleanly
+    ghServer.files.set("skills/legacy/drop-me.md", {
+      content: hugeContent,
+      isBinary: false,
+    });
+    const delRes = await callTool("commit", {
+      message: "chore(skills): delete legacy oversized skill",
+      deletions: ["skills/legacy/drop-me.md"],
+    });
+    expect(delRes.isError).toBeUndefined();
+    expect(delRes.structuredContent?.committed).toBe(true);
+    expect(ghServer.files.has("skills/legacy/drop-me.md")).toBe(false);
   });
 });

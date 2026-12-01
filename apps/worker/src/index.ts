@@ -64,6 +64,7 @@ export {
 } from "./github.ts";
 export {
   createMcpHandler,
+  MAX_COMMIT_FILE_BYTES,
   MAX_MCP_REQUEST_BYTES,
   MCP_PROTOCOL_VERSION,
   MCP_TOOL_DEFINITIONS,
