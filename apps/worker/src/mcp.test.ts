@@ -1797,5 +1797,22 @@ describe("Worker Layer 3 — Streamable HTTP /mcp & all 8 MemFS v2 MCP tools", (
     });
     expect(searchWorkflow.isError).toBeUndefined();
     expect(searchWorkflow.structuredContent?.count).toBe(1);
+
+    // 6. NUL-byte content is rejected before publishing (both dry_run and live commit) so commit never creates binary blobs
+    const nulDryRun = await callTool("commit", {
+      message: "feat(skills): binary skill preview",
+      writes: [{ path: "skills/test/SKILL.md", content: "hello\u0000world" }],
+      dry_run: true,
+    });
+    expect(nulDryRun.isError).toBe(true);
+    expect(nulDryRun.structuredContent?.code).toBe("BINARY_CONTENT");
+
+    const nulLive = await callTool("commit", {
+      message: "feat(skills): binary skill live",
+      writes: [{ path: "skills/test/SKILL.md", content: "hello\u0000world" }],
+    });
+    expect(nulLive.isError).toBe(true);
+    expect(nulLive.structuredContent?.code).toBe("BINARY_CONTENT");
+    expect(ghServer.files.has("skills/test/SKILL.md")).toBe(false);
   });
 });

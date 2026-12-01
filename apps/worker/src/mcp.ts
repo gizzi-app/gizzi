@@ -1190,6 +1190,15 @@ async function handleCommitTool(params: {
   }
 
   for (const w of writes) {
+    if (w.content.includes("\u0000")) {
+      return toolError(
+        `File ${JSON.stringify(w.path)} contains a NUL (\\u0000) byte; binary content is not allowed in text MemFS commits.`,
+        {
+          code: "BINARY_CONTENT",
+          path: w.path,
+        },
+      );
+    }
     const byteLength = utf8ByteLength(w.content);
     if (byteLength > MAX_COMMIT_FILE_BYTES) {
       return toolError(
