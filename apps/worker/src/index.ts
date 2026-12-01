@@ -1,4 +1,69 @@
 import { MEMFS_LAYOUT_VERSION } from "@gizzi/memfs";
 
-export const WORKER_SERVICE_NAME = "gizzi-mcp-worker" as const;
+export {
+  base64ToBytes,
+  base64ToUtf8,
+  base64UrlToBytes,
+  bytesToBase64,
+  bytesToBase64Url,
+  type CryptoErrorCode,
+  decryptSecret,
+  type EncryptionKeyRing,
+  encryptSecret,
+  parseEncryptionKeyRing,
+  randomBase64Url,
+  sha256Base64Url,
+  timingSafeEqual,
+  utf8ToBase64,
+  WorkerCryptoError,
+} from "./crypto.ts";
+export {
+  DEFAULT_GITHUB_API_ORIGIN,
+  DEFAULT_GITHUB_ORIGIN,
+  DEFAULT_MCP_ORIGIN,
+  DEFAULT_SITE_ORIGIN,
+  type KVNamespaceLike,
+  type KVNamespaceListKey,
+  type KVNamespaceListOptions,
+  type KVNamespaceListResult,
+  type KVNamespacePutOptions,
+  type OAuthGrantProps,
+  type RateLimitLike,
+  type RateLimitOutcome,
+  resolveOrigin,
+  WORKER_SERVICE_NAME,
+  WORKER_VERSION,
+  type WorkerEnv,
+} from "./env.ts";
+export {
+  type AccessibleRepo,
+  type AccessibleReposResult,
+  type BackupTagResult,
+  type CreateBackupTagInput,
+  type CreateSignedCommitInput,
+  type FetchLike,
+  GitHubApiError,
+  GitHubClient,
+  type GitHubClientOptions,
+  type GitHubErrorCode,
+  type GitHubUser,
+  type InitializeEmptyRepoInput,
+  type InitializeEmptyRepoResult,
+  isValidGitRefName,
+  type LoadMemorySnapshotOptions,
+  type MemorySnapshot,
+  type ReadFileResult,
+  type RepoInfo,
+  type SignedCommitResult,
+} from "./github.ts";
+export {
+  EncryptedTokenStore,
+  GitHubAuthExpiredError,
+  type GitHubTokenBundle,
+  type TokenAuthErrorCode,
+  type TokenOwnerContext,
+  type TokenStoreOptions,
+  type ValidAccessTokenResult,
+} from "./token-store.ts";
+
 export const SUPPORTED_MEMFS_VERSION = MEMFS_LAYOUT_VERSION;
