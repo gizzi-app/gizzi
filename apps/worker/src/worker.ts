@@ -11,6 +11,7 @@ import {
   resolveOrigin,
   type WorkerEnv,
 } from "./env.ts";
+import { createMcpHandler } from "./mcp.ts";
 import {
   createDefaultHandler,
   createTokenExchangeCallback,
@@ -32,7 +33,7 @@ const PURGE_CURSOR_TTL_SECONDS = 7 * 24 * 60 * 60; // 7-day safety TTL
 const MAX_PURGE_BATCHES_PER_RUN = 5;
 
 /**
- * Authenticated `/mcp` resource handler seam wired in Layer 3 (`worker/mcp-tools`).
+ * Authenticated `/mcp` resource handler contract mounted inside `OAuthProvider`.
  */
 export interface McpApiHandler {
   fetch(
@@ -49,29 +50,6 @@ export interface CreateWorkerAppOptions {
   readonly now?: () => number;
 }
 
-const DEFAULT_STUB_MCP_HANDLER: McpApiHandler = {
-  fetch(): Response {
-    return new Response(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: null,
-        error: {
-          code: -32601,
-          message:
-            "MCP JSON-RPC tool dispatch is wired in Layer 3 (worker/mcp-tools).",
-        },
-      }),
-      {
-        status: 501,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
-        },
-      },
-    );
-  },
-};
-
 function buildOAuthProvider(
   mcpOrigin: string,
   options: CreateWorkerAppOptions,
@@ -86,7 +64,7 @@ function buildOAuthProvider(
     now,
   };
 
-  const apiHandler = options.mcpHandler ?? DEFAULT_STUB_MCP_HANDLER;
+  const apiHandler = options.mcpHandler ?? createMcpHandler(flowDeps);
 
   return new OAuthProvider<WorkerEnv>({
     apiRoute: `${mcpOrigin}/mcp`,
