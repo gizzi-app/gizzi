@@ -128,9 +128,9 @@ export class EncryptedTokenStore {
   private readonly keyRing: EncryptionKeyRing;
   private readonly refreshSkewMs: number;
   private readonly now: () => number;
-  private readonly inFlightRefreshes = new Map<
+  private readonly inFlightLookups = new Map<
     string,
-    Promise<GitHubTokenBundle>
+    Promise<ValidAccessTokenResult>
   >();
 
   constructor(options: TokenStoreOptions) {
@@ -140,7 +140,30 @@ export class EncryptedTokenStore {
     this.now = options.now ?? (() => Date.now());
   }
 
-  async saveToken(
+  private async decryptEnvelope(
+    envelope: string,
+    aad: string,
+  ): Promise<GitHubTokenBundle> {
+    let parsed: unknown;
+    try {
+      const plaintext = await decryptSecret(this.keyRing, envelope, aad);
+      parsed = JSON.parse(plaintext);
+    } catch {
+      throw new GitHubAuthExpiredError(
+        "CORRUPT_TOKEN",
+        "Stored GitHub authorization could not be decrypted; please reconnect Gizzi.",
+      );
+    }
+    if (!isValidTokenBundle(parsed)) {
+      throw new GitHubAuthExpiredError(
+        "CORRUPT_TOKEN",
+        "Stored GitHub authorization payload is malformed; please reconnect Gizzi.",
+      );
+    }
+    return parsed;
+  }
+
+  private async persistToken(
     recordId: string,
     owner: TokenOwnerContext,
     bundle: GitHubTokenBundle,
@@ -165,17 +188,57 @@ export class EncryptedTokenStore {
     });
   }
 
+  async saveToken(
+    recordId: string,
+    owner: TokenOwnerContext,
+    bundle: GitHubTokenBundle,
+  ): Promise<void> {
+    await this.persistToken(recordId, owner, bundle);
+    this.inFlightLookups.delete(
+      `${recordId}:${owner.githubUserId}:${owner.repoFullName}`,
+    );
+  }
+
   async deleteToken(recordId: string): Promise<void> {
     assertValidRecordId(recordId);
     await this.kv.delete(`${KV_KEY_PREFIX}${recordId}`);
+    const prefix = `${recordId}:`;
+    for (const key of this.inFlightLookups.keys()) {
+      if (key.startsWith(prefix)) {
+        this.inFlightLookups.delete(key);
+      }
+    }
   }
 
-  async getValidAccessToken(
+  private async tryRecoverRotatedEnvelope(
+    kvKey: string,
+    staleEnvelope: string,
+    aad: string,
+  ): Promise<ValidAccessTokenResult | null> {
+    const latest = await this.kv.get(kvKey, "text");
+    if (latest === staleEnvelope) {
+      await this.kv.delete(kvKey);
+      return null;
+    }
+    if (latest === null) {
+      return null;
+    }
+    try {
+      const latestBundle = await this.decryptEnvelope(latest, aad);
+      if (this.now() < latestBundle.accessTokenExpiresAt) {
+        return { accessToken: latestBundle.accessToken, refreshed: true };
+      }
+    } catch {
+      // Do not delete an envelope written by a newer isolate; let the caller re-auth
+    }
+    return null;
+  }
+
+  private async resolveAccessToken(
     recordId: string,
     owner: TokenOwnerContext,
     refreshFn: (refreshToken: string) => Promise<GitHubTokenBundle>,
   ): Promise<ValidAccessTokenResult> {
-    assertValidRecordId(recordId);
     const kvKey = `${KV_KEY_PREFIX}${recordId}`;
     const envelope = await this.kv.get(kvKey, "text");
     if (envelope === null) {
@@ -186,23 +249,7 @@ export class EncryptedTokenStore {
     }
 
     const aad = buildTokenAad(recordId, owner);
-    let parsed: unknown;
-    try {
-      const plaintext = await decryptSecret(this.keyRing, envelope, aad);
-      parsed = JSON.parse(plaintext);
-    } catch {
-      throw new GitHubAuthExpiredError(
-        "CORRUPT_TOKEN",
-        "Stored GitHub authorization could not be decrypted; please reconnect Gizzi.",
-      );
-    }
-
-    if (!isValidTokenBundle(parsed)) {
-      throw new GitHubAuthExpiredError(
-        "CORRUPT_TOKEN",
-        "Stored GitHub authorization payload is malformed; please reconnect Gizzi.",
-      );
-    }
+    const parsed = await this.decryptEnvelope(envelope, aad);
 
     const nowMs = this.now();
     if (nowMs + this.refreshSkewMs < parsed.accessTokenExpiresAt) {
@@ -214,46 +261,65 @@ export class EncryptedTokenStore {
       (parsed.refreshTokenExpiresAt !== null &&
         nowMs >= parsed.refreshTokenExpiresAt)
     ) {
-      await this.kv.delete(kvKey);
+      const recovered = await this.tryRecoverRotatedEnvelope(
+        kvKey,
+        envelope,
+        aad,
+      );
+      if (recovered !== null) {
+        return recovered;
+      }
       throw new GitHubAuthExpiredError(
         "REFRESH_EXPIRED",
         "GitHub session expired; please re-authorize Gizzi.",
       );
     }
 
-    const flightKey = `${recordId}:${owner.githubUserId}:${owner.repoFullName}`;
-    const existingFlight = this.inFlightRefreshes.get(flightKey);
-    if (existingFlight !== undefined) {
-      const refreshedBundle = await existingFlight;
-      return { accessToken: refreshedBundle.accessToken, refreshed: true };
+    let nextBundle: GitHubTokenBundle;
+    try {
+      nextBundle = await refreshFn(parsed.refreshToken);
+    } catch (err) {
+      if (err instanceof GitHubApiError && err.code === "UNAUTHORIZED") {
+        const recovered = await this.tryRecoverRotatedEnvelope(
+          kvKey,
+          envelope,
+          aad,
+        );
+        if (recovered !== null) {
+          return recovered;
+        }
+        throw new GitHubAuthExpiredError(
+          "REFRESH_REJECTED",
+          "GitHub rejected the refresh token; please re-authorize Gizzi.",
+        );
+      }
+      throw err;
     }
 
-    const refreshToken = parsed.refreshToken;
-    const refreshPromise = (async (): Promise<GitHubTokenBundle> => {
-      let nextBundle: GitHubTokenBundle;
-      try {
-        nextBundle = await refreshFn(refreshToken);
-      } catch (err) {
-        if (err instanceof GitHubApiError && err.code === "UNAUTHORIZED") {
-          await this.kv.delete(kvKey);
-          throw new GitHubAuthExpiredError(
-            "REFRESH_REJECTED",
-            "GitHub rejected the refresh token; please re-authorize Gizzi.",
-          );
-        }
-        throw err;
-      }
+    await this.persistToken(recordId, owner, nextBundle);
+    return { accessToken: nextBundle.accessToken, refreshed: true };
+  }
 
-      await this.saveToken(recordId, owner, nextBundle);
-      return nextBundle;
-    })();
+  async getValidAccessToken(
+    recordId: string,
+    owner: TokenOwnerContext,
+    refreshFn: (refreshToken: string) => Promise<GitHubTokenBundle>,
+  ): Promise<ValidAccessTokenResult> {
+    assertValidRecordId(recordId);
+    const flightKey = `${recordId}:${owner.githubUserId}:${owner.repoFullName}`;
+    const existing = this.inFlightLookups.get(flightKey);
+    if (existing !== undefined) {
+      return existing;
+    }
 
-    this.inFlightRefreshes.set(flightKey, refreshPromise);
+    const lookupPromise = this.resolveAccessToken(recordId, owner, refreshFn);
+    this.inFlightLookups.set(flightKey, lookupPromise);
     try {
-      const nextBundle = await refreshPromise;
-      return { accessToken: nextBundle.accessToken, refreshed: true };
+      return await lookupPromise;
     } finally {
-      this.inFlightRefreshes.delete(flightKey);
+      if (this.inFlightLookups.get(flightKey) === lookupPromise) {
+        this.inFlightLookups.delete(flightKey);
+      }
     }
   }
 }

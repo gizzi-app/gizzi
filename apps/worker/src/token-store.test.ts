@@ -242,4 +242,135 @@ describe("EncryptedTokenStore", () => {
       }),
     ).rejects.toMatchObject({ code: "REFRESH_EXPIRED" });
   });
+
+  it("coalesces overlapping read/decrypt/refresh calls even when a second KV read would be delayed", async () => {
+    const baseKv = new MemoryKv();
+    const keyRing = await parseEncryptionKeyRing(baseKey);
+    const nowMs = 1_700_000_000_000;
+    const recordId = randomBase64Url(24);
+
+    // Seed KV with an expiring token
+    const seeder = new EncryptedTokenStore({
+      kv: baseKv,
+      keyRing,
+      now: () => nowMs,
+    });
+    await seeder.saveToken(recordId, owner, {
+      accessToken: "ghu_old",
+      accessTokenExpiresAt: nowMs - 1000,
+      refreshToken: "ghr_old_single_use",
+      refreshTokenExpiresAt: nowMs + 86_400_000,
+    });
+
+    // Instrument KV so a 2nd concurrent get() reads the stale envelope and resolves
+    // ONLY AFTER the 1st call has already refreshed and written the rotated envelope
+    let releaseSecondGet: () => void = () => {};
+    const secondGetGate = new Promise<void>((resolve) => {
+      releaseSecondGet = resolve;
+    });
+    let getCalls = 0;
+    const delayedKv: KVNamespaceLike = {
+      async get(key: string): Promise<string | null> {
+        const callNum = getCalls + 1;
+        getCalls = callNum;
+        const snapshot = await baseKv.get(key);
+        if (callNum === 2) {
+          await secondGetGate;
+        }
+        return snapshot;
+      },
+      put: (k, v, o) => baseKv.put(k, v, o),
+      delete: (k) => baseKv.delete(k),
+      list: (o) => baseKv.list(o),
+    };
+
+    const store = new EncryptedTokenStore({
+      kv: delayedKv,
+      keyRing,
+      now: () => nowMs,
+    });
+
+    let activeRefreshToken = "ghr_old_single_use";
+    let refreshCalls = 0;
+    const refreshFn = async (rt: string): Promise<GitHubTokenBundle> => {
+      refreshCalls += 1;
+      if (rt !== activeRefreshToken) {
+        throw new GitHubApiError({
+          status: 401,
+          code: "UNAUTHORIZED",
+          message: "bad_refresh_token",
+        });
+      }
+      activeRefreshToken = "ghr_rotated_valid";
+      return {
+        accessToken: "ghu_rotated_valid",
+        accessTokenExpiresAt: nowMs + 8 * 60 * 60 * 1000,
+        refreshToken: "ghr_rotated_valid",
+        refreshTokenExpiresAt: nowMs + 180 * 24 * 60 * 60 * 1000,
+      };
+    };
+
+    const p1 = store.getValidAccessToken(recordId, owner, refreshFn);
+    const p2 = store.getValidAccessToken(recordId, owner, refreshFn);
+
+    const r1 = await p1;
+    releaseSecondGet();
+    const r2 = await p2;
+
+    expect(r1).toEqual({ accessToken: "ghu_rotated_valid", refreshed: true });
+    expect(r2).toEqual({ accessToken: "ghu_rotated_valid", refreshed: true });
+    expect(refreshCalls).toBe(1);
+    expect(getCalls).toBe(1);
+    expect(baseKv.deleteCount).toBe(0);
+    expect(baseKv.data.has(`gh_tok:${recordId}`)).toBe(true);
+  });
+
+  it("recovers without deleting KV when a separate isolate already rotated the refresh token", async () => {
+    const kv = new MemoryKv();
+    const keyRing = await parseEncryptionKeyRing(baseKey);
+    const nowMs = 1_700_000_000_000;
+    const recordId = randomBase64Url(24);
+
+    const storeA = new EncryptedTokenStore({ kv, keyRing, now: () => nowMs });
+    await storeA.saveToken(recordId, owner, {
+      accessToken: "ghu_stale",
+      accessTokenExpiresAt: nowMs - 1000,
+      refreshToken: "ghr_v1",
+      refreshTokenExpiresAt: nowMs + 86_400_000,
+    });
+
+    // Store B reads the stale envelope BEFORE Store A rotates, then its refresh hits UNAUTHORIZED
+    let releaseStoreBRefresh: () => void = () => {};
+    const storeBGate = new Promise<void>((resolve) => {
+      releaseStoreBRefresh = resolve;
+    });
+    const storeB = new EncryptedTokenStore({ kv, keyRing, now: () => nowMs });
+
+    const pB = storeB.getValidAccessToken(recordId, owner, async () => {
+      await storeBGate;
+      throw new GitHubApiError({
+        status: 401,
+        code: "UNAUTHORIZED",
+        message: "bad_refresh_token (already rotated by isolate A)",
+      });
+    });
+
+    // Yield so Store B finishes kv.get() + decrypt before Store A rotates
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const rA = await storeA.getValidAccessToken(recordId, owner, async () => ({
+      accessToken: "ghu_v2",
+      accessTokenExpiresAt: nowMs + 8 * 60 * 60 * 1000,
+      refreshToken: "ghr_v2",
+      refreshTokenExpiresAt: nowMs + 180 * 24 * 60 * 60 * 1000,
+    }));
+    expect(rA).toEqual({ accessToken: "ghu_v2", refreshed: true });
+
+    releaseStoreBRefresh();
+    const rB = await pB;
+    expect(rB).toEqual({ accessToken: "ghu_v2", refreshed: true });
+    expect(kv.deleteCount).toBe(0);
+    expect(kv.data.has(`gh_tok:${recordId}`)).toBe(true);
+  });
 });
