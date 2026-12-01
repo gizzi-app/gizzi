@@ -1,6 +1,6 @@
 {
   "name": "gizzi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Cross-org Letta MemFS v2 Git-backed memory and canonical skills for Antigravity via remote MCP.",
   "license": "Apache-2.0",
