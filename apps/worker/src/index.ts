@@ -22,6 +22,12 @@ export {
   DEFAULT_GITHUB_ORIGIN,
   DEFAULT_MCP_ORIGIN,
   DEFAULT_SITE_ORIGIN,
+  GIZZI_OAUTH_SCOPES,
+  GIZZI_REQUIRED_SCOPES,
+  GIZZI_SCOPE_OFFLINE,
+  GIZZI_SCOPE_READ,
+  GIZZI_SCOPE_WRITE,
+  type GizziOAuthScope,
   type KVNamespaceLike,
   type KVNamespaceListKey,
   type KVNamespaceListOptions,
@@ -57,6 +63,40 @@ export {
   type SignedCommitResult,
 } from "./github.ts";
 export {
+  createDefaultHandler,
+  createTokenExchangeCallback,
+  defaultCreateGitHubClient,
+  type GitHubClientFactory,
+  handleStaticOrHealthRequest,
+  type OAuthFlowDependencies,
+} from "./oauth-flow.ts";
+export {
+  applySecurityHtmlHeaders,
+  escapeHtml,
+  type RenderConsentPageOptions,
+  type RenderRepoPickerPageOptions,
+  renderConsentPage,
+  renderErrorPage,
+  renderLandingPage,
+  renderPrivacyPage,
+  renderRepoPickerPage,
+  renderTermsPage,
+  SECURITY_HTML_HEADERS,
+  type StaticPageOptions,
+} from "./pages.ts";
+export {
+  ALLOWED_HTTPS_REDIRECT_URIS,
+  ANTIGRAVITY_CIMD_CLIENT_ID,
+  ANTIGRAVITY_CLOUD_CALLBACK,
+  ANTIGRAVITY_DESKTOP_CALLBACK,
+  isAllowedAuthRedirectUri,
+  isAllowedDcrRedirectUri,
+  isCimdClientId,
+  isLoopbackHostname,
+  isLoopbackRedirectUri,
+  validateDcrRegistration,
+} from "./redirect-policy.ts";
+export {
   EncryptedTokenStore,
   GitHubAuthExpiredError,
   type GitHubTokenBundle,
@@ -65,5 +105,12 @@ export {
   type TokenStoreOptions,
   type ValidAccessTokenResult,
 } from "./token-store.ts";
+export {
+  type CreateWorkerAppOptions,
+  createWorkerApp,
+  default as workerApp,
+  type GizziWorkerApp,
+  type McpApiHandler,
+} from "./worker.ts";
 
 export const SUPPORTED_MEMFS_VERSION = MEMFS_LAYOUT_VERSION;

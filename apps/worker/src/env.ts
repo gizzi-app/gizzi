@@ -1,3 +1,5 @@
+import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
+
 export const WORKER_SERVICE_NAME = "gizzi-mcp-worker" as const;
 export const WORKER_VERSION = "0.1.0" as const;
 
@@ -5,6 +7,23 @@ export const DEFAULT_MCP_ORIGIN = "https://mcp.gizzi.app" as const;
 export const DEFAULT_SITE_ORIGIN = "https://gizzi.app" as const;
 export const DEFAULT_GITHUB_API_ORIGIN = "https://api.github.com" as const;
 export const DEFAULT_GITHUB_ORIGIN = "https://github.com" as const;
+
+export const GIZZI_SCOPE_READ = "memory:read" as const;
+export const GIZZI_SCOPE_WRITE = "memory:write" as const;
+export const GIZZI_SCOPE_OFFLINE = "offline_access" as const;
+
+export const GIZZI_OAUTH_SCOPES = [
+  GIZZI_SCOPE_READ,
+  GIZZI_SCOPE_WRITE,
+  GIZZI_SCOPE_OFFLINE,
+] as const;
+
+export const GIZZI_REQUIRED_SCOPES = [
+  GIZZI_SCOPE_READ,
+  GIZZI_SCOPE_WRITE,
+] as const;
+
+export type GizziOAuthScope = (typeof GIZZI_OAUTH_SCOPES)[number];
 
 export interface KVNamespacePutOptions {
   readonly expiration?: number;
@@ -36,6 +55,12 @@ export interface KVNamespaceListResult {
  */
 export interface KVNamespaceLike {
   get(key: string, type?: "text"): Promise<string | null>;
+  get(key: string, options: { readonly type: "text" }): Promise<string | null>;
+  get<T = unknown>(key: string, type: "json"): Promise<T | null>;
+  get<T = unknown>(
+    key: string,
+    options: { readonly type: "json" },
+  ): Promise<T | null>;
   put(
     key: string,
     value: string,
@@ -58,6 +83,7 @@ export interface RateLimitLike {
 
 export interface WorkerEnv {
   readonly OAUTH_KV: KVNamespaceLike;
+  OAUTH_PROVIDER?: OAuthHelpers;
   readonly MCP_RATE_LIMITER?: RateLimitLike;
   readonly GITHUB_APP_CLIENT_ID: string;
   readonly GITHUB_APP_CLIENT_SECRET: string;
