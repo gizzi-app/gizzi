@@ -63,6 +63,14 @@ export {
   type SignedCommitResult,
 } from "./github.ts";
 export {
+  createMcpHandler,
+  MAX_MCP_REQUEST_BYTES,
+  MCP_PROTOCOL_VERSION,
+  MCP_TOOL_DEFINITIONS,
+  type McpHandlerDependencies,
+  SUPPORTED_MCP_PROTOCOL_VERSIONS,
+} from "./mcp.ts";
+export {
   createDefaultHandler,
   createTokenExchangeCallback,
   createTokenStoreResolver,
