@@ -22,9 +22,27 @@ class MemoryKv implements KVNamespaceLike {
   putCount = 0;
   deleteCount = 0;
 
-  async get(key: string): Promise<string | null> {
+  get(key: string, type?: "text"): Promise<string | null>;
+  get(key: string, options: { readonly type: "text" }): Promise<string | null>;
+  get<T = unknown>(key: string, type: "json"): Promise<T | null>;
+  get<T = unknown>(
+    key: string,
+    options: { readonly type: "json" },
+  ): Promise<T | null>;
+  async get(
+    key: string,
+    options?: "text" | "json" | { readonly type: "text" | "json" },
+  ): Promise<unknown> {
     this.getCount += 1;
-    return this.data.get(key)?.value ?? null;
+    const raw = this.data.get(key)?.value ?? null;
+    if (raw === null) {
+      return null;
+    }
+    const mode = typeof options === "string" ? options : options?.type;
+    if (mode === "json") {
+      return JSON.parse(raw);
+    }
+    return raw;
   }
 
   async put(
