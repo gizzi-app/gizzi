@@ -1530,4 +1530,145 @@ describe("Worker Layer 3 — Streamable HTTP /mcp & all 8 MemFS v2 MCP tools", (
     expect(delRes.structuredContent?.committed).toBe(true);
     expect(ghServer.files.has("skills/legacy/drop-me.md")).toBe(false);
   });
+
+  it("Codex PR #14 regressions: keeps memory commits/deletions working with >6 MiB of skills and rejects commits that exceed the 6 MiB non-skill snapshot cap", async () => {
+    const kv = new MemoryKv();
+    const ghServer = new FakeGitHubRepoServer();
+    const env = createTestEnv(kv);
+    const nowMs = Date.UTC(2026, 11, 1, 21, 50, 0);
+
+    const app = createWorkerApp({
+      now: () => nowMs,
+      createGitHubClient: (e) =>
+        new GitHubClient({
+          clientId: e.GITHUB_APP_CLIENT_ID,
+          clientSecret: e.GITHUB_APP_CLIENT_SECRET,
+          apiOrigin: GITHUB_API_ORIGIN,
+          webOrigin: GITHUB_ORIGIN,
+          fetchImpl: ghServer.fetchImpl,
+          now: () => nowMs,
+        }),
+    });
+
+    const token = await authorizeAndGetAccessToken(app, env, [
+      "memory:read",
+      "memory:write",
+    ]);
+
+    const callTool = async (
+      name: string,
+      args: Record<string, unknown> = {},
+    ) => {
+      const res = await rpcCall(app, env, token, {
+        jsonrpc: "2.0",
+        id: name,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      expect(res.status).toBe(200);
+      return (
+        (await res.json()) as {
+          result: {
+            isError?: boolean;
+            content: Array<{ type: string; text: string }>;
+            structuredContent?: Record<string, unknown>;
+          };
+        }
+      ).result;
+    };
+
+    expect((await callTool("init")).isError).toBeUndefined();
+
+    // Populate eleven 512 KiB skills (below per-file limit, ~5.63 MiB total)
+    const maxSkillBody = "s".repeat(512 * 1024);
+    for (let i = 1; i <= 11; i += 1) {
+      const idx = String(i).padStart(2, "0");
+      ghServer.files.set(`skills/s${idx}/SKILL.md`, {
+        content: maxSkillBody,
+        isBinary: false,
+      });
+    }
+
+    // Adding a 12th skill (521,730 bytes, below 512 KiB) pushes aggregate skills > 6 MiB
+    const twelfthSkill = await callTool("commit", {
+      message: "feat(skills): add twelfth large skill",
+      writes: [
+        {
+          path: "skills/s12/SKILL.md",
+          content: "s".repeat(521_730),
+        },
+      ],
+    });
+    expect(twelfthSkill.isError).toBeUndefined();
+    expect(twelfthSkill.structuredContent?.committed).toBe(true);
+
+    // Updating workflow.md (which sorts AFTER skills/) MUST still succeed cleanly
+    const updateWorkflow = await callTool("commit", {
+      message: "docs(memory): update workflow after >6 MiB skills",
+      writes: [
+        {
+          path: "workflow.md",
+          content:
+            "---\nname: workflow\ndescription: Workflow conventions.\n---\n\nAlways sign commits.\n",
+        },
+      ],
+    });
+    expect(updateWorkflow.isError).toBeUndefined();
+    expect(updateWorkflow.structuredContent?.committed).toBe(true);
+
+    // Deleting skills/s12/SKILL.md MUST still succeed cleanly
+    const deleteTwelfth = await callTool("commit", {
+      message: "chore(skills): prune twelfth skill",
+      deletions: ["skills/s12/SKILL.md"],
+    });
+    expect(deleteTwelfth.isError).toBeUndefined();
+    expect(deleteTwelfth.structuredContent?.committed).toBe(true);
+    expect(ghServer.files.has("skills/s12/SKILL.md")).toBe(false);
+
+    // doctor and boot stay healthy with zero false oversized warnings
+    const docRes = await callTool("doctor");
+    const docReport = docRes.structuredContent?.report as
+      | { ok: boolean; errors: string[] }
+      | undefined;
+    expect(docReport?.ok).toBe(true);
+    expect(docRes.structuredContent?.skippedOversizedPaths).toEqual([]);
+
+    const bootRes = await callTool("boot");
+    const bootPrompt = String(bootRes.structuredContent?.prompt ?? "");
+    expect(bootPrompt).toContain("Always sign commits.");
+    expect(bootRes.structuredContent?.skippedOversizedPaths).toEqual([]);
+
+    // Non-skill files: pushing non-skill aggregate size past 6 MiB MUST be rejected before publishing
+    const nonSkillChunk = "d".repeat(512 * 1024);
+    for (let i = 1; i <= 11; i += 1) {
+      const idx = String(i).padStart(2, "0");
+      ghServer.files.set(`archive-${idx}.txt`, {
+        content: nonSkillChunk,
+        isBinary: false,
+      });
+    }
+    const overNonSkillBudget = await callTool("commit", {
+      message: "chore(data): push non-skill snapshot past 6 MiB",
+      writes: [{ path: "archive-12.txt", content: nonSkillChunk }],
+    });
+    expect(overNonSkillBudget.isError).toBe(true);
+    expect(overNonSkillBudget.structuredContent?.code).toBe(
+      "SNAPSHOT_TOO_LARGE",
+    );
+    expect(ghServer.files.has("archive-12.txt")).toBe(false);
+
+    // Because the over-budget commit was rejected, subsequent workflow.md commits still succeed
+    const afterRejectWorkflow = await callTool("commit", {
+      message: "docs(memory): verify workflow remains editable",
+      writes: [
+        {
+          path: "workflow.md",
+          content:
+            "---\nname: workflow\ndescription: Workflow conventions.\n---\n\nAlways sign commits and stay bounded.\n",
+        },
+      ],
+    });
+    expect(afterRejectWorkflow.isError).toBeUndefined();
+    expect(afterRejectWorkflow.structuredContent?.committed).toBe(true);
+  });
 });

@@ -33,7 +33,6 @@ import {
   GitHubApiError,
   type GitHubClient,
   isValidGitRefName,
-  type MemorySnapshot,
 } from "./github.ts";
 import {
   createTokenStoreResolver,
@@ -55,7 +54,8 @@ export const SUPPORTED_MCP_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
 
 export const MAX_MCP_REQUEST_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const MAX_COMMIT_FILE_BYTES = 512 * 1024; // 512 KiB per file (matches loadMemorySnapshot cap)
-const OVERSIZED_PLACEHOLDER = "[oversized file omitted from snapshot]\n";
+export const MAX_SNAPSHOT_TOTAL_BYTES = 6 * 1024 * 1024; // 6 MiB non-skill aggregate snapshot cap
+const SKILL_PLACEHOLDER = "[skill content omitted from snapshot]\n";
 const MAX_WRITES_PER_COMMIT = 100;
 const MAX_DELETIONS_PER_COMMIT = 100;
 const MAX_SEARCH_MATCHES = 500;
@@ -815,36 +815,170 @@ async function resolveGitHubAccessToken(params: {
   return accessToken;
 }
 
-function buildValidationTree(
-  snapshot: MemorySnapshot,
-  omitPaths: ReadonlySet<string> = new Set(),
-): MemoryTree {
-  if (
-    snapshot.skippedBinaryPaths.length === 0 &&
-    snapshot.skippedOversizedPaths.length === 0
-  ) {
-    return snapshot.tree;
+interface SplitRepoSnapshot {
+  readonly isEmpty: boolean;
+  readonly headOid: string | null;
+  readonly truncated: boolean;
+  readonly memoryTree: MemoryTree;
+  readonly skippedMemoryBinaryPaths: readonly string[];
+  readonly skippedMemoryOversizedPaths: readonly string[];
+  readonly skillPaths: readonly string[];
+  readonly fetchedSkillTree: MemoryTree;
+  readonly skippedTouchedSkillBinaryPaths: readonly string[];
+}
+
+async function loadSplitRepoSnapshot(params: {
+  readonly github: GitHubClient;
+  readonly accessToken: string;
+  readonly owner: string;
+  readonly repo: string;
+  readonly branch: string;
+  readonly fetchSkillPaths?: ReadonlySet<string>;
+}): Promise<SplitRepoSnapshot> {
+  // 1. Load non-skill files independently so large/abundant skills/** cannot
+  //    consume the 6 MiB aggregate snapshot budget and evict memory/config files.
+  const memorySnapshot = await params.github.loadMemorySnapshot(
+    params.accessToken,
+    {
+      owner: params.owner,
+      repo: params.repo,
+      branch: params.branch,
+      pathFilter: (relPath) => !isSkillPath(relPath),
+    },
+  );
+
+  if (memorySnapshot.isEmpty || memorySnapshot.headOid === null) {
+    return {
+      isEmpty: true,
+      headOid: null,
+      truncated: false,
+      memoryTree: memorySnapshot.tree,
+      skippedMemoryBinaryPaths: [],
+      skippedMemoryOversizedPaths: [],
+      skillPaths: [],
+      fetchedSkillTree: Object.create(null) as MemoryTree,
+      skippedTouchedSkillBinaryPaths: [],
+    };
   }
-  const tree = cloneTree(snapshot.tree);
-  for (const relPath of snapshot.skippedBinaryPaths) {
+
+  // 2. Enumerate existing skills/** paths without downloading skill blob bodies
+  //    so Markdown links and path collisions validate cleanly regardless of skill volume.
+  const skillInventory = await params.github.loadMemorySnapshot(
+    params.accessToken,
+    {
+      owner: params.owner,
+      repo: params.repo,
+      branch: params.branch,
+      pathFilter: (relPath) => isSkillPath(relPath),
+      maxBlobBytes: 0,
+      maxTotalBytes: 0,
+    },
+  );
+
+  if (skillInventory.headOid !== memorySnapshot.headOid) {
+    throw new GitHubApiError({
+      status: 409,
+      code: "CONFLICT",
+      message:
+        "Repository HEAD advanced while loading snapshot; re-read latest memory and retry.",
+    });
+  }
+
+  const skillPathSet = new Set<string>([
+    ...Object.keys(skillInventory.tree),
+    ...skillInventory.skippedBinaryPaths,
+    ...skillInventory.skippedOversizedPaths,
+  ]);
+
+  let fetchedSkillTree = Object.create(null) as MemoryTree;
+  let skippedTouchedSkillBinaryPaths: readonly string[] = [];
+  let touchedTruncated = false;
+
+  // 3. When committing writes/deletions targeting existing skills/** files, fetch
+  //    only those blobs for exact diffs, no-op detection, and binary guards.
+  if (params.fetchSkillPaths !== undefined && params.fetchSkillPaths.size > 0) {
+    const requestedExistingSkills = new Set<string>();
+    for (const relPath of params.fetchSkillPaths) {
+      if (skillPathSet.has(relPath)) {
+        requestedExistingSkills.add(relPath);
+      }
+    }
+
+    if (requestedExistingSkills.size > 0) {
+      const touchedSkills = await params.github.loadMemorySnapshot(
+        params.accessToken,
+        {
+          owner: params.owner,
+          repo: params.repo,
+          branch: params.branch,
+          pathFilter: (relPath) => requestedExistingSkills.has(relPath),
+        },
+      );
+      if (touchedSkills.headOid !== memorySnapshot.headOid) {
+        throw new GitHubApiError({
+          status: 409,
+          code: "CONFLICT",
+          message:
+            "Repository HEAD advanced while loading snapshot; re-read latest memory and retry.",
+        });
+      }
+      fetchedSkillTree = touchedSkills.tree;
+      skippedTouchedSkillBinaryPaths = touchedSkills.skippedBinaryPaths;
+      touchedTruncated = touchedSkills.truncated;
+    }
+  }
+
+  return {
+    isEmpty: false,
+    headOid: memorySnapshot.headOid,
+    truncated:
+      memorySnapshot.truncated || skillInventory.truncated || touchedTruncated,
+    memoryTree: memorySnapshot.tree,
+    skippedMemoryBinaryPaths: memorySnapshot.skippedBinaryPaths,
+    skippedMemoryOversizedPaths: memorySnapshot.skippedOversizedPaths,
+    skillPaths: [...skillPathSet].sort(),
+    fetchedSkillTree,
+    skippedTouchedSkillBinaryPaths,
+  };
+}
+
+function buildSplitValidationTree(
+  snapshot: SplitRepoSnapshot,
+  omitPlaceholderPaths: ReadonlySet<string> = new Set(),
+): MemoryTree {
+  const tree = cloneTree(snapshot.memoryTree);
+
+  for (const [relPath, content] of Object.entries(snapshot.fetchedSkillTree)) {
+    tree[relPath] = content;
+  }
+
+  for (const relPath of snapshot.skippedMemoryBinaryPaths) {
     if (
       !isMemoryFilePath(relPath) &&
-      !omitPaths.has(relPath) &&
+      !omitPlaceholderPaths.has(relPath) &&
       !Object.hasOwn(tree, relPath)
     ) {
       tree[relPath] = "";
     }
   }
-  for (const relPath of snapshot.skippedOversizedPaths) {
-    if (
-      isSkillPath(relPath) &&
-      !omitPaths.has(relPath) &&
-      !Object.hasOwn(tree, relPath)
-    ) {
-      tree[relPath] = OVERSIZED_PLACEHOLDER;
+
+  for (const relPath of snapshot.skillPaths) {
+    if (!Object.hasOwn(tree, relPath) && !omitPlaceholderPaths.has(relPath)) {
+      tree[relPath] = SKILL_PLACEHOLDER;
     }
   }
+
   return tree;
+}
+
+function computeNonSkillBytes(tree: MemoryTree): number {
+  let total = 0;
+  for (const [relPath, content] of Object.entries(tree)) {
+    if (!isSkillPath(relPath) && !hasGitMetadataSegment(relPath)) {
+      total += utf8ByteLength(content);
+    }
+  }
+  return total;
 }
 
 async function handleBootTool(params: {
@@ -857,7 +991,9 @@ async function handleBootTool(params: {
     params.args.branch,
     params.props.defaultBranch,
   );
-  const snapshot = await params.github.loadMemorySnapshot(params.accessToken, {
+  const snapshot = await loadSplitRepoSnapshot({
+    github: params.github,
+    accessToken: params.accessToken,
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
@@ -879,17 +1015,17 @@ async function handleBootTool(params: {
     });
   }
 
-  const prompt = renderBootPrompt(snapshot.tree);
-  const report = runDoctor(buildValidationTree(snapshot));
+  const prompt = renderBootPrompt(snapshot.memoryTree);
+  const report = runDoctor(buildSplitValidationTree(snapshot));
   const warnings = [...report.warnings];
   if (snapshot.truncated) {
     warnings.push(
       "Repository tree was truncated by GitHub API; some memory files may be omitted.",
     );
   }
-  if (snapshot.skippedOversizedPaths.length > 0) {
+  if (snapshot.skippedMemoryOversizedPaths.length > 0) {
     warnings.push(
-      `Skipped ${snapshot.skippedOversizedPaths.length} oversized file(s): ${snapshot.skippedOversizedPaths.join(", ")}`,
+      `Skipped ${snapshot.skippedMemoryOversizedPaths.length} oversized file(s): ${snapshot.skippedMemoryOversizedPaths.join(", ")}`,
     );
   }
 
@@ -906,8 +1042,8 @@ async function handleBootTool(params: {
     headOid: snapshot.headOid,
     prompt,
     truncated: snapshot.truncated,
-    skippedBinaryPaths: snapshot.skippedBinaryPaths,
-    skippedOversizedPaths: snapshot.skippedOversizedPaths,
+    skippedBinaryPaths: snapshot.skippedMemoryBinaryPaths,
+    skippedOversizedPaths: snapshot.skippedMemoryOversizedPaths,
     warnings,
     doctor: {
       ok: report.ok,
@@ -1066,26 +1202,37 @@ async function handleCommitTool(params: {
 
   const normalizedWritePaths = new Set<string>();
   const normalizedRequestedPaths = new Set<string>();
+  const touchedSkillPaths = new Set<string>();
   for (const w of writes) {
     const norm = normalizeRelPath(w.path);
     if (norm !== null) {
       normalizedWritePaths.add(norm);
       normalizedRequestedPaths.add(norm);
+      if (isSkillPath(norm)) {
+        touchedSkillPaths.add(norm);
+      }
     }
   }
   for (const d of deletions) {
     const norm = normalizeRelPath(d);
     if (norm !== null) {
       normalizedRequestedPaths.add(norm);
+      if (isSkillPath(norm)) {
+        touchedSkillPaths.add(norm);
+      }
     }
   }
 
-  // Load full repository snapshot (including skills/**) so Markdown links to skills
-  // and path collisions are validated accurately during memory-only commits.
-  const snapshot = await params.github.loadMemorySnapshot(params.accessToken, {
+  // Load non-skill files independently from skills/** so large/abundant skills cannot
+  // exhaust the 6 MiB snapshot cap and evict memory/config files, while preserving
+  // all skill paths for link validation and fetching only targeted skill blobs.
+  const snapshot = await loadSplitRepoSnapshot({
+    github: params.github,
+    accessToken: params.accessToken,
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
+    fetchSkillPaths: touchedSkillPaths,
   });
 
   if (snapshot.isEmpty || snapshot.headOid === null) {
@@ -1111,25 +1258,21 @@ async function handleCommitTool(params: {
     );
   }
 
-  // Only block commits when non-skill memory/config files were skipped as oversized;
-  // pre-existing oversized skills/** remain recoverable via overwrite or deletion.
-  const blockingOversized = snapshot.skippedOversizedPaths.filter(
-    (p) => !isSkillPath(p),
-  );
-  if (blockingOversized.length > 0) {
+  if (snapshot.skippedMemoryOversizedPaths.length > 0) {
     return toolError(
-      `Refusing to commit on an incomplete snapshot because oversized file(s) were skipped: ${blockingOversized.join(", ")}`,
+      `Refusing to commit on an incomplete snapshot because oversized non-skill file(s) were skipped: ${snapshot.skippedMemoryOversizedPaths.join(", ")}`,
       {
         code: "SNAPSHOT_INCOMPLETE",
-        skippedOversizedPaths: blockingOversized,
+        skippedOversizedPaths: snapshot.skippedMemoryOversizedPaths,
         headOid: snapshot.headOid,
       },
     );
   }
 
-  const targetedBinary = snapshot.skippedBinaryPaths.filter((p) =>
-    normalizedRequestedPaths.has(p),
-  );
+  const targetedBinary = [
+    ...snapshot.skippedMemoryBinaryPaths,
+    ...snapshot.skippedTouchedSkillBinaryPaths,
+  ].filter((p) => normalizedRequestedPaths.has(p));
   if (targetedBinary.length > 0) {
     return toolError(
       `Cannot modify or delete binary file(s) via text MemFS commit: ${targetedBinary.join(", ")}`,
@@ -1157,7 +1300,7 @@ async function handleCommitTool(params: {
     );
   }
 
-  const baseTree = buildValidationTree(snapshot, normalizedWritePaths);
+  const baseTree = buildSplitValidationTree(snapshot, normalizedWritePaths);
   const plan = planCommit(baseTree, {
     writes,
     deletions,
@@ -1178,6 +1321,24 @@ async function handleCommitTool(params: {
         errors: plan.errors,
         doctor: plan.doctor,
         unifiedDiff: plan.unifiedDiff,
+      },
+    );
+  }
+
+  const nextNonSkillBytes = computeNonSkillBytes(plan.nextTree);
+  if (nextNonSkillBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
+    return toolError(
+      `Commit would exceed maximum ${MAX_SNAPSHOT_TOTAL_BYTES}-byte non-skill snapshot limit (${nextNonSkillBytes} bytes). Trim or split non-skill files before committing.`,
+      {
+        code: "SNAPSHOT_TOO_LARGE",
+        ok: false,
+        dryRun,
+        committed: false,
+        repo: params.props.repoFullName,
+        branch,
+        headOid: snapshot.headOid,
+        totalBytes: nextNonSkillBytes,
+        maxBytes: MAX_SNAPSHOT_TOTAL_BYTES,
       },
     );
   }
@@ -1398,13 +1559,15 @@ async function handleDoctorTool(params: {
     params.args.branch,
     params.props.defaultBranch,
   );
-  const snapshot = await params.github.loadMemorySnapshot(params.accessToken, {
+  const snapshot = await loadSplitRepoSnapshot({
+    github: params.github,
+    accessToken: params.accessToken,
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
   });
 
-  const report = runDoctor(buildValidationTree(snapshot));
+  const report = runDoctor(buildSplitValidationTree(snapshot));
   const lines = [
     `Doctor (${params.props.repoFullName}@${branch}): ${report.ok ? "OK" : "FAILED"}`,
     `Core budget: ${report.rootChars}/${report.rootMaxChars} chars (~${report.rootTokensEst} tokens), ${report.rootFileCount} root files, ${report.contentFileCount} total content files.`,
@@ -1428,7 +1591,7 @@ async function handleDoctorTool(params: {
     headOid: snapshot.headOid,
     isEmpty: snapshot.isEmpty,
     truncated: snapshot.truncated,
-    skippedOversizedPaths: snapshot.skippedOversizedPaths,
+    skippedOversizedPaths: snapshot.skippedMemoryOversizedPaths,
     report,
   });
 }
@@ -1446,13 +1609,15 @@ async function handleInitTool(params: {
     params.props.defaultBranch,
   );
 
-  const snapshot = await params.github.loadMemorySnapshot(params.accessToken, {
+  const snapshot = await loadSplitRepoSnapshot({
+    github: params.github,
+    accessToken: params.accessToken,
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
   });
 
-  const existingKeys = Object.keys(snapshot.tree);
+  const existingKeys = Object.keys(snapshot.memoryTree);
   // If an empty-repo bootstrap commit wrote only `.memfs.config.json` and the
   // follow-up scaffold commit failed transiently, allow retrying `init` to finish.
   const isPartialBootstrap =
@@ -1460,18 +1625,19 @@ async function handleInitTool(params: {
     !snapshot.truncated &&
     existingKeys.length === 1 &&
     existingKeys[0] === MEMFS_CONFIG_PATH &&
-    snapshot.skippedBinaryPaths.length === 0 &&
-    snapshot.skippedOversizedPaths.length === 0;
+    snapshot.skillPaths.length === 0 &&
+    snapshot.skippedMemoryBinaryPaths.length === 0 &&
+    snapshot.skippedMemoryOversizedPaths.length === 0;
 
   if (
     !snapshot.isEmpty &&
     !isPartialBootstrap &&
-    (Object.hasOwn(snapshot.tree, MEMFS_CONFIG_PATH) ||
-      Object.hasOwn(snapshot.tree, MEMORY_INDEX_FILENAME) ||
-      snapshot.skippedOversizedPaths.includes(MEMFS_CONFIG_PATH) ||
-      snapshot.skippedOversizedPaths.includes(MEMORY_INDEX_FILENAME) ||
-      snapshot.skippedBinaryPaths.includes(MEMFS_CONFIG_PATH) ||
-      snapshot.skippedBinaryPaths.includes(MEMORY_INDEX_FILENAME))
+    (Object.hasOwn(snapshot.memoryTree, MEMFS_CONFIG_PATH) ||
+      Object.hasOwn(snapshot.memoryTree, MEMORY_INDEX_FILENAME) ||
+      snapshot.skippedMemoryOversizedPaths.includes(MEMFS_CONFIG_PATH) ||
+      snapshot.skippedMemoryOversizedPaths.includes(MEMORY_INDEX_FILENAME) ||
+      snapshot.skippedMemoryBinaryPaths.includes(MEMFS_CONFIG_PATH) ||
+      snapshot.skippedMemoryBinaryPaths.includes(MEMORY_INDEX_FILENAME))
   ) {
     return toolError(
       `Repository ${params.props.repoFullName}@${branch} is already initialized with MemFS v2 (${MEMFS_CONFIG_PATH} or ${MEMORY_INDEX_FILENAME} already exists).`,
@@ -1563,10 +1729,7 @@ async function handleInitTool(params: {
     );
   }
 
-  const blockingOversized = snapshot.skippedOversizedPaths.filter(
-    (p) => !isSkillPath(p),
-  );
-  if (snapshot.truncated || blockingOversized.length > 0) {
+  if (snapshot.truncated || snapshot.skippedMemoryOversizedPaths.length > 0) {
     return toolError(
       "Repository snapshot is incomplete (truncated or contains oversized files); refusing to initialize.",
       {
@@ -1574,16 +1737,16 @@ async function handleInitTool(params: {
         repo: params.props.repoFullName,
         branch,
         headOid: snapshot.headOid,
-        skippedOversizedPaths: blockingOversized,
+        skippedOversizedPaths: snapshot.skippedMemoryOversizedPaths,
       },
     );
   }
 
-  const skippedBinarySet = new Set(snapshot.skippedBinaryPaths);
+  const skippedBinarySet = new Set(snapshot.skippedMemoryBinaryPaths);
   const writes: FileWrite[] = [];
   for (const relPath of sortedScaffoldPaths) {
     if (
-      Object.hasOwn(snapshot.tree, relPath) ||
+      Object.hasOwn(snapshot.memoryTree, relPath) ||
       skippedBinarySet.has(relPath)
     ) {
       continue;
@@ -1594,7 +1757,7 @@ async function handleInitTool(params: {
     }
   }
 
-  const plan = planCommit(buildValidationTree(snapshot), {
+  const plan = planCommit(buildSplitValidationTree(snapshot), {
     writes,
     allowConfigChange: true,
   });
@@ -1609,6 +1772,21 @@ async function handleInitTool(params: {
         headOid: snapshot.headOid,
         errors: plan.errors,
         doctor: plan.doctor,
+      },
+    );
+  }
+
+  const nextNonSkillBytes = computeNonSkillBytes(plan.nextTree);
+  if (nextNonSkillBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
+    return toolError(
+      `Initializing MemFS v2 would exceed maximum ${MAX_SNAPSHOT_TOTAL_BYTES}-byte non-skill snapshot limit (${nextNonSkillBytes} bytes).`,
+      {
+        code: "SNAPSHOT_TOO_LARGE",
+        repo: params.props.repoFullName,
+        branch,
+        headOid: snapshot.headOid,
+        totalBytes: nextNonSkillBytes,
+        maxBytes: MAX_SNAPSHOT_TOTAL_BYTES,
       },
     );
   }
