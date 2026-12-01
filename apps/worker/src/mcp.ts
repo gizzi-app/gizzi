@@ -3,10 +3,12 @@ import {
   type OAuthResourceContext,
 } from "@cloudflare/workers-oauth-provider";
 import {
+  baseName,
   buildInitScaffold,
   cloneTree,
   type FileWrite,
   hasGitMetadataSegment,
+  isIgnoredMemoryPath,
   isMemoryFilePath,
   isSkillPath,
   listTree,
@@ -14,10 +16,12 @@ import {
   MEMORY_INDEX_FILENAME,
   type MemoryTree,
   normalizeRelPath,
+  pathDepth,
   planCommit,
   renderBootPrompt,
   runDoctor,
   searchTree,
+  type TreeEntryKind,
   utf8ByteLength,
 } from "@gizzi/memfs";
 import {
@@ -1414,6 +1418,158 @@ async function handleCommitTool(params: {
   );
 }
 
+function matchesPathPrefix(
+  relPath: string,
+  prefix: string | undefined,
+): boolean {
+  if (prefix === undefined || prefix.length === 0) {
+    return true;
+  }
+  const normalized = prefix.replace(/^\/+/, "");
+  if (normalized.endsWith("/")) {
+    return relPath.startsWith(normalized);
+  }
+  return relPath === normalized || relPath.startsWith(`${normalized}/`);
+}
+
+function isHiddenRelPath(relPath: string): boolean {
+  return relPath.split("/").some((part) => part.startsWith("."));
+}
+
+function classifyListEntryKind(relPath: string): TreeEntryKind {
+  if (relPath === MEMFS_CONFIG_PATH) {
+    return "config";
+  }
+  if (isSkillPath(relPath)) {
+    return "skill";
+  }
+  if (!isIgnoredMemoryPath(relPath) && relPath.endsWith(".md")) {
+    if (baseName(relPath) === MEMORY_INDEX_FILENAME) {
+      return "index";
+    }
+    return relPath.includes("/") ? "deferred" : "core";
+  }
+  return "other";
+}
+
+interface FilteredRepoSnapshot {
+  readonly isEmpty: boolean;
+  readonly headOid: string | null;
+  readonly truncated: boolean;
+  readonly tree: MemoryTree;
+  readonly skippedBinaryPaths: readonly string[];
+  readonly skippedOversizedPaths: readonly string[];
+}
+
+async function loadFilteredRepoSnapshot(params: {
+  readonly github: GitHubClient;
+  readonly accessToken: string;
+  readonly owner: string;
+  readonly repo: string;
+  readonly branch: string;
+  readonly includeSkills: boolean;
+  readonly prefix?: string;
+  readonly pathPredicate: (relPath: string) => boolean;
+}): Promise<FilteredRepoSnapshot> {
+  const normalizedPrefix = params.prefix?.replace(/^\/+/, "");
+  const hasPrefix =
+    normalizedPrefix !== undefined && normalizedPrefix.length > 0;
+  const prefixIsSkillOnly = hasPrefix && isSkillPath(normalizedPrefix);
+  const needsMemory = !prefixIsSkillOnly;
+  const needsSkills = params.includeSkills && (!hasPrefix || prefixIsSkillOnly);
+
+  if (!needsMemory && !needsSkills) {
+    return params.github.loadMemorySnapshot(params.accessToken, {
+      owner: params.owner,
+      repo: params.repo,
+      branch: params.branch,
+      pathFilter: () => false,
+    });
+  }
+
+  if (needsMemory && !needsSkills) {
+    return params.github.loadMemorySnapshot(params.accessToken, {
+      owner: params.owner,
+      repo: params.repo,
+      branch: params.branch,
+      pathFilter: (relPath) =>
+        !isSkillPath(relPath) && params.pathPredicate(relPath),
+    });
+  }
+
+  if (!needsMemory && needsSkills) {
+    return params.github.loadMemorySnapshot(params.accessToken, {
+      owner: params.owner,
+      repo: params.repo,
+      branch: params.branch,
+      pathFilter: (relPath) =>
+        isSkillPath(relPath) && params.pathPredicate(relPath),
+    });
+  }
+
+  // Both non-skill and skill files can match: load non-skill files first so large
+  // skills/** cannot exhaust the 6 MiB budget and evict memory files like workflow.md.
+  const memSnap = await params.github.loadMemorySnapshot(params.accessToken, {
+    owner: params.owner,
+    repo: params.repo,
+    branch: params.branch,
+    pathFilter: (relPath) =>
+      !isSkillPath(relPath) && params.pathPredicate(relPath),
+  });
+
+  if (memSnap.isEmpty || memSnap.headOid === null) {
+    return memSnap;
+  }
+
+  const skillSnap = await params.github.loadMemorySnapshot(params.accessToken, {
+    owner: params.owner,
+    repo: params.repo,
+    branch: params.branch,
+    pathFilter: (relPath) =>
+      isSkillPath(relPath) && params.pathPredicate(relPath),
+  });
+
+  if (skillSnap.headOid !== memSnap.headOid) {
+    throw new GitHubApiError({
+      status: 409,
+      code: "CONFLICT",
+      message:
+        "Repository HEAD advanced while loading snapshot; retry the request.",
+    });
+  }
+
+  const mergedTree = cloneTree(memSnap.tree);
+  for (const [relPath, content] of Object.entries(skillSnap.tree)) {
+    mergedTree[relPath] = content;
+  }
+
+  return {
+    isEmpty: false,
+    headOid: memSnap.headOid,
+    truncated: memSnap.truncated || skillSnap.truncated,
+    tree: mergedTree,
+    skippedBinaryPaths: [
+      ...memSnap.skippedBinaryPaths,
+      ...skillSnap.skippedBinaryPaths,
+    ].sort(),
+    skippedOversizedPaths: [
+      ...memSnap.skippedOversizedPaths,
+      ...skillSnap.skippedOversizedPaths,
+    ].sort(),
+  };
+}
+
+interface WorkerListEntry {
+  readonly path: string;
+  readonly kind: TreeEntryKind;
+  readonly depth: number;
+  readonly chars: number | null;
+  readonly bytes: number | null;
+  readonly description: string | null;
+  readonly contentLoaded: boolean;
+  readonly isBinary?: boolean;
+}
+
 async function handleSearchTool(params: {
   readonly args: Record<string, unknown>;
   readonly props: OAuthGrantProps;
@@ -1449,13 +1605,16 @@ async function handleSearchTool(params: {
     maxMatches = params.args.max_matches;
   }
 
-  const snapshot = await params.github.loadMemorySnapshot(params.accessToken, {
+  const snapshot = await loadFilteredRepoSnapshot({
+    github: params.github,
+    accessToken: params.accessToken,
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
-    ...(includeSkills
-      ? {}
-      : { pathFilter: (relPath: string) => !isSkillPath(relPath) }),
+    includeSkills,
+    ...(prefix !== undefined ? { prefix } : {}),
+    pathPredicate: (relPath) =>
+      !hasGitMetadataSegment(relPath) && matchesPathPrefix(relPath, prefix),
   });
 
   const result = searchTree(snapshot.tree, {
@@ -1512,30 +1671,95 @@ async function handleListTool(params: {
     params.props.defaultBranch,
   );
 
-  const snapshot = await params.github.loadMemorySnapshot(params.accessToken, {
+  const matchesListPath = (relPath: string): boolean => {
+    if (hasGitMetadataSegment(relPath)) {
+      return false;
+    }
+    if (
+      !includeHidden &&
+      isHiddenRelPath(relPath) &&
+      relPath !== MEMFS_CONFIG_PATH
+    ) {
+      return false;
+    }
+    if (!includeSkills && isSkillPath(relPath)) {
+      return false;
+    }
+    return matchesPathPrefix(relPath, prefix);
+  };
+
+  const snapshot = await loadFilteredRepoSnapshot({
+    github: params.github,
+    accessToken: params.accessToken,
     owner: params.props.repoOwner,
     repo: params.props.repoName,
     branch,
-    ...(includeSkills
-      ? {}
-      : { pathFilter: (relPath: string) => !isSkillPath(relPath) }),
+    includeSkills,
+    ...(prefix !== undefined ? { prefix } : {}),
+    pathPredicate: matchesListPath,
   });
 
-  const entries = listTree(snapshot.tree, {
+  const loadedEntries = listTree(snapshot.tree, {
     ...(prefix !== undefined ? { prefix } : {}),
     includeSkills,
     includeHidden,
   });
 
+  const entriesByPath = new Map<string, WorkerListEntry>();
+  for (const entry of loadedEntries) {
+    entriesByPath.set(entry.path, {
+      ...entry,
+      contentLoaded: true,
+    });
+  }
+
+  for (const relPath of snapshot.skippedBinaryPaths) {
+    if (matchesListPath(relPath) && !entriesByPath.has(relPath)) {
+      entriesByPath.set(relPath, {
+        path: relPath,
+        kind: classifyListEntryKind(relPath),
+        depth: pathDepth(relPath),
+        chars: null,
+        bytes: null,
+        description: null,
+        contentLoaded: false,
+        isBinary: true,
+      });
+    }
+  }
+
+  for (const relPath of snapshot.skippedOversizedPaths) {
+    if (matchesListPath(relPath) && !entriesByPath.has(relPath)) {
+      entriesByPath.set(relPath, {
+        path: relPath,
+        kind: classifyListEntryKind(relPath),
+        depth: pathDepth(relPath),
+        chars: null,
+        bytes: null,
+        description: null,
+        contentLoaded: false,
+      });
+    }
+  }
+
+  const entries = [...entriesByPath.values()].sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+  );
+
   const text =
     entries.length === 0
       ? `No matching files in ${params.props.repoFullName}@${branch}.`
       : entries
-          .map((e) =>
-            e.description !== null
+          .map((e) => {
+            if (!e.contentLoaded) {
+              return e.isBinary
+                ? `${e.path} [${e.kind}, binary]`
+                : `${e.path} [${e.kind}, content omitted — use \`read\` to inspect]`;
+            }
+            return e.description !== null
               ? `${e.path} [${e.kind}, ${e.chars} chars] — ${e.description}`
-              : `${e.path} [${e.kind}, ${e.chars} chars]`,
-          )
+              : `${e.path} [${e.kind}, ${e.chars} chars]`;
+          })
           .join("\n");
 
   return toolOk(text, {
@@ -1546,6 +1770,8 @@ async function handleListTool(params: {
     count: entries.length,
     entries,
     truncated: snapshot.truncated,
+    skippedBinaryPaths: snapshot.skippedBinaryPaths,
+    skippedOversizedPaths: snapshot.skippedOversizedPaths,
   });
 }
 

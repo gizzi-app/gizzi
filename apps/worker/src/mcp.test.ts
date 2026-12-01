@@ -1671,4 +1671,131 @@ describe("Worker Layer 3 — Streamable HTTP /mcp & all 8 MemFS v2 MCP tools", (
     expect(afterRejectWorkflow.isError).toBeUndefined();
     expect(afterRejectWorkflow.structuredContent?.committed).toBe(true);
   });
+
+  it("Codex PR #14 regressions: list and search preserve full path inventory and prefix scoping with >6 MiB of skills", async () => {
+    const kv = new MemoryKv();
+    const ghServer = new FakeGitHubRepoServer();
+    const env = createTestEnv(kv);
+    const nowMs = Date.UTC(2026, 11, 1, 22, 0, 0);
+
+    const app = createWorkerApp({
+      now: () => nowMs,
+      createGitHubClient: (e) =>
+        new GitHubClient({
+          clientId: e.GITHUB_APP_CLIENT_ID,
+          clientSecret: e.GITHUB_APP_CLIENT_SECRET,
+          apiOrigin: GITHUB_API_ORIGIN,
+          webOrigin: GITHUB_ORIGIN,
+          fetchImpl: ghServer.fetchImpl,
+          now: () => nowMs,
+        }),
+    });
+
+    const token = await authorizeAndGetAccessToken(app, env, [
+      "memory:read",
+      "memory:write",
+    ]);
+
+    const callTool = async (
+      name: string,
+      args: Record<string, unknown> = {},
+    ) => {
+      const res = await rpcCall(app, env, token, {
+        jsonrpc: "2.0",
+        id: name,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      expect(res.status).toBe(200);
+      return (
+        (await res.json()) as {
+          result: {
+            isError?: boolean;
+            content: Array<{ type: string; text: string }>;
+            structuredContent?: Record<string, unknown>;
+          };
+        }
+      ).result;
+    };
+
+    expect((await callTool("init")).isError).toBeUndefined();
+    ghServer.files.set("workflow.md", {
+      content:
+        "---\nname: workflow\ndescription: Workflow conventions.\n---\n\nWORKFLOW_NEEDLE\n",
+      isBinary: false,
+    });
+
+    // Populate thirteen 512 KiB skills (~6.5 MiB total) so skills/13 and skills/12 exceed 6 MiB collectively
+    for (let i = 1; i <= 13; i += 1) {
+      const idx = String(i).padStart(2, "0");
+      const header = `---\nname: skill-${idx}\ndescription: Skill ${idx} guide.\n---\n\nNEEDLE_IN_SKILL_${idx}\n`;
+      const padding = "x".repeat(512 * 1024 - header.length);
+      ghServer.files.set(`skills/${idx}/SKILL.md`, {
+        content: header + padding,
+        isBinary: false,
+      });
+    }
+
+    // 1. Prefix-scoped list("skills/12/") applies prefix before budget and loads full metadata
+    const listSkill12 = await callTool("list", { prefix: "skills/12/" });
+    expect(listSkill12.isError).toBeUndefined();
+    expect(listSkill12.structuredContent?.count).toBe(1);
+    const skill12Entries = (listSkill12.structuredContent?.entries ??
+      []) as Array<{
+      path: string;
+      description: string | null;
+      contentLoaded?: boolean;
+    }>;
+    expect(skill12Entries[0]?.path).toBe("skills/12/SKILL.md");
+    expect(skill12Entries[0]?.description).toBe("Skill 12 guide.");
+    expect(skill12Entries[0]?.contentLoaded).toBe(true);
+    expect(listSkill12.structuredContent?.skippedOversizedPaths).toEqual([]);
+
+    // 2. Broad list("skills/") returns ALL 13 skill paths and surfaces skipped content paths
+    const listAllSkills = await callTool("list", { prefix: "skills/" });
+    expect(listAllSkills.isError).toBeUndefined();
+    expect(listAllSkills.structuredContent?.count).toBe(13);
+    const allSkillEntries = (listAllSkills.structuredContent?.entries ??
+      []) as Array<{ path: string; contentLoaded?: boolean }>;
+    const allSkillPaths = allSkillEntries.map((e) => e.path);
+    expect(allSkillPaths).toContain("skills/12/SKILL.md");
+    expect(allSkillPaths).toContain("skills/13/SKILL.md");
+    const skippedSkills = (listAllSkills.structuredContent
+      ?.skippedOversizedPaths ?? []) as string[];
+    expect(skippedSkills).toContain("skills/13/SKILL.md");
+
+    // 3. Full list() preserves workflow.md metadata AND includes all 13 skills
+    const listEverything = await callTool("list");
+    expect(listEverything.isError).toBeUndefined();
+    const everythingEntries = (listEverything.structuredContent?.entries ??
+      []) as Array<{
+      path: string;
+      description: string | null;
+      contentLoaded?: boolean;
+    }>;
+    const workflowEntry = everythingEntries.find(
+      (e) => e.path === "workflow.md",
+    );
+    expect(workflowEntry?.contentLoaded).toBe(true);
+    expect(workflowEntry?.description).toBe("Workflow conventions.");
+    expect(everythingEntries.map((e) => e.path)).toContain(
+      "skills/13/SKILL.md",
+    );
+
+    // 4. Prefix-scoped search("skills/12/") finds content inside skill 12 despite >6 MiB total skills
+    const searchSkill12 = await callTool("search", {
+      prefix: "skills/12/",
+      query: "NEEDLE_IN_SKILL_12",
+    });
+    expect(searchSkill12.isError).toBeUndefined();
+    expect(searchSkill12.structuredContent?.count).toBe(1);
+
+    // 5. Full search(include_skills: true) still finds workflow.md even with >6 MiB of skills
+    const searchWorkflow = await callTool("search", {
+      query: "WORKFLOW_NEEDLE",
+      include_skills: true,
+    });
+    expect(searchWorkflow.isError).toBeUndefined();
+    expect(searchWorkflow.structuredContent?.count).toBe(1);
+  });
 });
